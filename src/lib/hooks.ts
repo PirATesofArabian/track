@@ -2,8 +2,21 @@ import { useEffect, useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { DEFAULT_PROFILE, DEFAULT_SETTINGS, db, type Profile, type Routine, type Settings } from './db'
 import { buildExerciseIndex } from './perf'
+import { coachedBy, getAccount, isGuest, type Account } from './account'
 import { V_TAPER } from './plan'
 
+/** True when someone else (a coach the person chose) sets this account's goals and targets. The tools to change them are then hidden. */
+export function useCoached(): string[] {
+  const [v, setV] = useState(coachedBy)
+  useEffect(() => { const f = () => setV(coachedBy()); window.addEventListener('coached-change', f); return () => window.removeEventListener('coached-change', f) }, [])
+  return v
+}
+/** Who is using the app: signed in, trying it without an account, or neither (the welcome screen shows). Follows sign-in, sign-out and an ended session. */
+export function useAuth(): { acct: Account | null; guest: boolean } {
+  const [, bump] = useState(0)
+  useEffect(() => { const f = () => bump((n) => n + 1); window.addEventListener('auth-change', f); return () => window.removeEventListener('auth-change', f) }, [])
+  return { acct: getAccount(), guest: isGuest() }
+}
 export function useSettings(): Settings {
   return useLiveQuery(async () => (await db.settings.get(1)) ?? DEFAULT_SETTINGS, []) ?? DEFAULT_SETTINGS
 }

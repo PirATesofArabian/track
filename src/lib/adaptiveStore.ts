@@ -1,4 +1,5 @@
 // Storage + apply layer for the adaptive plan (their `Iu`, `Lu`, event/pain/memory CRUD). Backed by IndexedDB tables.
+import { coachedBy } from './account'
 import { useMemo } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, DEFAULT_SETTINGS, type EventKind, type PainArea, type PainRec, type Routine, type Settings } from './db'
@@ -70,7 +71,8 @@ type SlotChange = Extract<Change, { kind: 'sets' | 'swap' | 'deload' | 'session'
 
 export async function applyDecision(d: Decision, idx: ExIndex, opts: { accept?: string[]; record?: boolean } = {}) {
   const accept = new Set(opts.accept ?? d.changes.map((c) => c.id))
-  const chosen = d.changes.filter((c) => accept.has(c.id))
+  // When a coach sets this account's targets, the weekly review leaves calories and protein to them.
+  const chosen = d.changes.filter((c) => accept.has(c.id) && !(coachedBy().length && (c.kind === 'calories' || c.kind === 'protein')))
   const applied: string[] = [], skipped: string[] = []
   await db.transaction('rw', [db.routines, db.settings, db.pain, db.kv], async () => {
     const routines = await db.routines.toArray()

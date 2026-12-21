@@ -181,6 +181,38 @@ async function main() {
   assert.equal((await raw(0)).changes.find((c) => c.uid === photo.uid).deleted, true)
   ok('deleting a photo removes its file from the server')
 
+  // 11. signing in again must not trust an old cursor: a browser that synced with a previous server (same address, same name) re-reads and re-sends everything
+  const { authenticate } = await import('../src/lib/account')
+  await db.water.put({ date: '2026-03-01', ml: 111 }) // an older local row the server never saw
+  const oldState = { user: 'tester', server: base, last: 1 }
+  localStorage.setItem('tracker-sync', JSON.stringify({ ...oldState, user: 'tester', server: base, cursor: 99999, since: Date.now() + 60_000 })) // ahead of this server, and "already sent"
+  await db.syncTombstones.clear()
+  await db.water.put({ date: '2026-03-01', ml: 111 })
+  await post('/api/sync', { cursor: 0, changes: [{ uid: 'only-on-server', tbl: 'water', data: { date: '2026-03-02', ml: 222 }, updatedAt: Date.now(), deleted: false }] }, reg.body.token)
+  await authenticate('login', base, 'tester', 'longenough1')
+  assert.equal(localStorage.getItem('tracker-sync'), null, 'signing in clears the saved cursor')
+  await syncNow()
+  assert.equal(((await db.water.get('2026-03-02')) as any)?.ml, 222, 'after signing in the server data arrives, even with a stale cursor saved before')
+  assert.ok((await raw(0)).changes.some((c) => c.tbl === 'water' && (c.data as any)?.date === '2026-03-01'), 'and the older local row reaches the server')
+  // a server that was rebuilt (cursor ahead of everything it holds) tells the client to start over, and the client then re-sends its own rows
+  await post('/api/sync', { cursor: 0, changes: [{ uid: 'rebuilt-1', tbl: 'water', data: { date: '2026-03-03', ml: 333 }, updatedAt: Date.now(), deleted: false }] }, reg.body.token)
+  const behind = await post('/api/sync', { cursor: 987654, changes: [] }, reg.body.token)
+  assert.equal(behind.body.reset, true); assert.ok(behind.body.changes.length >= 3, 'a reset replies with everything')
+  assert.equal((await post('/api/sync', { cursor: 0, changes: [] }, reg.body.token)).body.reset, false)
+  await db.water.put({ date: '2026-03-04', ml: 444 })
+  localStorage.setItem('tracker-sync', JSON.stringify({ user: 'tester', server: base, cursor: 987654, since: Date.now() + 5000, last: 1 }))
+  await syncNow()
+  assert.equal(JSON.parse(localStorage.getItem('tracker-sync')!).since, 0, 'after a reset the next round sends every local row')
+  await syncNow()
+  assert.ok((await raw(0)).changes.some((c) => (c.data as any)?.date === '2026-03-04'), 'the local row the server never saw is now on it')
+  assert.equal(((await db.water.get('2026-03-03')) as any)?.ml, 333, 'and the server row arrived')
+  ok('a client whose position is ahead of a rebuilt server starts over and re-sends its rows')
+  const { signOut } = await import('../src/lib/account')
+  localStorage.setItem('tracker-sync', JSON.stringify({ user: 'tester', server: base, cursor: 5, since: 5, last: 5 }))
+  await signOut()
+  assert.equal(localStorage.getItem('tracker-sync'), null, 'signing out clears it too')
+  ok('signing in or out resets the sync position, so a login always does a full merge')
+
   console.log('\nALL PASSED')
 }
 

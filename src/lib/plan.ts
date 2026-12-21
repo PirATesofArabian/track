@@ -62,6 +62,38 @@ export const V_TAPER: Routine = {
   ] as PlanDay[],
 }
 
+/** A beginner's three full-body days (Mon, Wed, Fri). Double progression: when every set reaches the top of the range at the target RIR, add the smallest load. */
+export const FULL_BODY_3: Routine = {
+  name: 'Full body, 3 days (beginner)',
+  description: 'Three full-body sessions a week with a rest day between. Double progression: when every set reaches the top of the rep range at the target RIR, add the smallest load. Stop sets 1–3 reps before failure while learning. Replace any exercise that hurts.',
+  days: [
+    { name: 'Full body A', focus: 'Legs, chest, back, shoulders', weekdays: [1], exercises: [
+      x('leg-press', 3, 8, 12, '2–3', C, 'Feet shoulder width, controlled, full comfortable depth.'),
+      x('dumbbell-bench-press', 3, 8, 12, '2–3', C, 'Shoulder blades pinned back, feet planted.'),
+      x('lat-pulldown', 3, 8, 12, '2–3', C, 'Pull the elbows down, chest up.'),
+      x('machine-shoulder-press', 2, 8, 12, '2–3', I),
+      x('seated-leg-curl', 2, 10, 15, '1–2', I),
+      x('plank', 2, 20, 40, '', I, 'Seconds. Ribs down, do not sag.'),
+    ] },
+    { name: 'Full body B', focus: 'Glutes, back, chest, arms', weekdays: [3], exercises: [
+      x('dumbbell-romanian-deadlift', 3, 8, 12, '2–3', C, 'Hinge at the hips, flat back, dumbbells close to the legs.'),
+      x('machine-chest-press', 3, 8, 12, '2–3', C),
+      x('seated-cable-row', 3, 8, 12, '2–3', C, 'Chest tall, squeeze the shoulder blades back.'),
+      x('hip-thrust', 2, 8, 12, '1–2', C, 'Pause at the top, ribs down.'),
+      x('dumbbell-lateral-raise', 2, 12, 20, '1–2', I),
+      x('dumbbell-curl', 2, 10, 15, '1–2', I),
+    ] },
+    { name: 'Full body C', focus: 'Legs, back, shoulders, arms', weekdays: [5], exercises: [
+      x('goblet-squat', 3, 8, 12, '2–3', C, 'Dumbbell at the chest, knees track over the toes.'),
+      x('one-arm-dumbbell-row', 3, 8, 12, '2–3', C),
+      x('dumbbell-bench-press', 2, 8, 12, '2–3', C),
+      x('leg-extension', 2, 10, 15, '1–2', I),
+      x('triceps-rope-pushdown', 2, 10, 15, '1–2', I),
+      x('standing-calf-raise', 2, 10, 15, '1–2', I),
+    ] },
+  ] as PlanDay[],
+}
+
 export const PLAN_NOTES = [
   'Weeks 1–2: calibrate — if full volume is a jump, start with 2 work sets on most exercises at 2–3 RIR.',
   'Weeks 3–5: progress — add reps before load; don’t add exercises while lifts progress.',

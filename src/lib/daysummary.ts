@@ -8,6 +8,7 @@ import { isWork, sessionPerf, setVolume, type ExIndex, type Session } from './pe
 import { realChange, suggestNext } from './science'
 import { setText } from './format'
 import { shiftDate } from './util'
+import { targetsOn } from './targets'
 
 export type Inputs = { logs: FoodEntry[]; workouts: Workout[]; activity: ActivityLog[]; water: Water[]; weights: BodyWeight[]; profile: Profile }
 
@@ -48,7 +49,8 @@ const USUAL_DAYS = 14, RANK_DAYS = 30
 type Def = { id: string; label: string; unit: string; pick: (f: DayFacts) => number; use: (f: DayFacts) => boolean; target?: number; kind?: 'cap' | 'goal' | 'aim' }
 const mean = (a: number[]) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null)
 
-export function compareDay(date: string, d: Inputs, idx: ExIndex, s: Settings): { rows: Row[]; foodDays: number; trainDays: number } {
+export function compareDay(date: string, d: Inputs, idx: ExIndex, settings: Settings): { rows: Row[]; foodDays: number; trainDays: number } {
+  const s = targetsOn(settings, date) // the targets that day had
   const facts = (n: number) => dayFacts(shiftDate(date, -n), d, idx)
   const today = facts(0)
   const past = Array.from({ length: RANK_DAYS }, (_, i) => facts(i + 1))
@@ -94,21 +96,23 @@ export function stalled(sessions: Session[]): boolean {
 }
 
 export function tomorrowPlan(o: { date: string; d: Inputs; idx: ExIndex; s: Settings; routines: Routine[] }): Tomorrow {
-  const { date, d, idx, s } = o
-  const day = dayFacts(date, d, idx), next = shiftDate(date, 1)
+  const { date, d, idx } = o
+  const next = shiftDate(date, 1)
+  const s = targetsOn(o.s, date), n = targetsOn(o.s, next) // s judges the day just ended; n is what tomorrow aims for
+  const day = dayFacts(date, d, idx)
   const up = nextPlanDay(o.routines, d.workouts, date)
   const planned = up?.d ?? null
 
   const notes: string[] = []
   if (day.foodLogged) {
-    if (day.f > s.f) notes.push(`Fat was ${Math.round(day.f - s.f)} g over its limit. Keep tomorrow at ${s.f} g or less. There is nothing to make up.`)
-    if (day.p < s.p * 0.9) notes.push(`Protein was ${Math.round(s.p - day.p)} g short. Put protein in every meal, about ${Math.round(s.p / 4)} g each.`)
-    if (day.kcal > s.kcal * 1.07) notes.push(`You ate ${Math.round(day.kcal - s.kcal)} kcal over. Do not skip meals to pay it back. Hit the same target.`)
-    else if (day.kcal < s.kcal * 0.85) notes.push(`You ate ${Math.round(s.kcal - day.kcal)} kcal under. Do not try to catch up. Hit the same target.`)
+    if (day.f > s.f) notes.push(`Fat was ${Math.round(day.f - s.f)} g over its limit. Keep tomorrow at ${n.f} g or less. There is nothing to make up.`)
+    if (day.p < s.p * 0.9) notes.push(`Protein was ${Math.round(s.p - day.p)} g short. Put protein in every meal, about ${Math.round(n.p / 4)} g each.`)
+    if (day.kcal > s.kcal * 1.07) notes.push(`You ate ${Math.round(day.kcal - s.kcal)} kcal over. Do not skip meals to pay it back. Aim for ${n.kcal} kcal.`)
+    else if (day.kcal < s.kcal * 0.85) notes.push(`You ate ${Math.round(s.kcal - day.kcal)} kcal under. Do not try to catch up. Aim for ${n.kcal} kcal.`)
   }
-  if (day.waterMl > 0 && day.waterMl < s.waterGoal * 0.8) notes.push(`Water was ${Math.round(day.waterMl)} ml. Aim for ${s.waterGoal} ml.`)
-  if (day.steps > 0 && day.steps < s.stepGoal * 0.8) notes.push(`Steps were ${day.steps.toLocaleString('en-IN')}. Aim for ${s.stepGoal.toLocaleString('en-IN')}.`)
-  if (!notes.length) notes.push(day.foodLogged ? 'Nothing needs fixing. Repeat the same targets.' : 'No full day of food logged, so the targets stay as they are.')
+  if (day.waterMl > 0 && day.waterMl < s.waterGoal * 0.8) notes.push(`Water was ${Math.round(day.waterMl)} ml. Aim for ${n.waterGoal} ml.`)
+  if (day.steps > 0 && day.steps < s.stepGoal * 0.8) notes.push(`Steps were ${day.steps.toLocaleString('en-IN')}. Aim for ${n.stepGoal.toLocaleString('en-IN')}.`)
+  if (!notes.length) notes.push(day.foodLogged ? (s.kcal === n.kcal && s.p === n.p ? 'Nothing needs fixing. Repeat the same targets.' : 'Nothing needs fixing. Tomorrow’s targets are the ones below.') : 'No full day of food logged, so the targets stay as they are.')
 
   const done = d.workouts.filter((w) => w.finishedAt && w.date <= date).sort((a, b) => b.date.localeCompare(a.date) || b.startedAt - a.startedAt)
   const lifts: LiftPlan[] = (planned?.exercises ?? []).map((p) => {
@@ -131,5 +135,5 @@ export function tomorrowPlan(o: { date: string; d: Inputs; idx: ExIndex; s: Sett
       target: `${p.sets}×${p.repMin}–${p.repMax}${p.rir ? ` @${p.rir} RIR` : ''}`,
     }
   })
-  return { date: next, sessionName: planned ? planned.name : null, after: up?.after ?? null, food: { kcal: s.kcal, p: s.p, c: s.c, f: s.f, waterMl: s.waterGoal, steps: s.stepGoal, perMealP: Math.round(s.p / 4), notes }, lifts }
+  return { date: next, sessionName: planned ? planned.name : null, after: up?.after ?? null, food: { kcal: n.kcal, p: n.p, c: n.c, f: n.f, waterMl: n.waterGoal, steps: n.stepGoal, perMealP: Math.round(n.p / 4), notes }, lifts }
 }

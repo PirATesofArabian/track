@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db } from '../lib/db'
 import { useExerciseIndex, useProfile, useSettings } from '../lib/hooks'
+import { targetsOn } from '../lib/targets'
 import { buildWeeklyReport, mondayOf, muscleLabel, type Action, type WeeklyReport } from '../lib/weekly'
 import { addDays, reportWindow } from '../lib/adaptive'
 import { Bar, Btn, Card, Chart, Empty, Stat } from '../lib/ui'
@@ -27,7 +28,7 @@ export function ReportView() {
     const prevActions = (data.prev?.report as WeeklyReport | undefined)?.actions as Action[] | undefined
     return buildWeeklyReport({
       weekStart: week, idx, workouts: data.workouts, logs: data.logs, weights: data.weights, measurements: data.measurements, goals: data.goals,
-      targets: { kcal: settings.kcal, proteinG: settings.p }, ownTargets: true, fatLoss: profile.goal === 'fat_loss', planned, previousActions: prevActions ?? null,
+      targets: { kcal: settings.kcal, proteinG: settings.p }, targetsOn: (d) => { const t = targetsOn(settings, d); return { kcal: t.kcal, proteinG: t.p } }, ownTargets: true, fatLoss: profile.goal === 'fat_loss', planned, previousActions: prevActions ?? null,
     })
   }, [data, week, idx, settings, profile])
 

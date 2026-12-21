@@ -3,11 +3,11 @@
 // (tombstones), then pull whatever the server holds that is newer. The server keeps the higher updatedAt; ties keep what it has.
 import { useSyncExternalStore } from 'react'
 import type { IndexableType } from 'dexie'
-import { ApiError, apiPost, downloadPhoto, forgetAccount, getAccount, uploadPhoto, type Account } from './account'
+import { ApiError, apiPost, downloadPhoto, forgetAccount, getAccount, uploadPhoto, type Account, setCoachedBy } from './account'
 import { KEEP_ID, NATURAL_KEY, SYNC_TABLES, bigId, db, syncSignal, type Tombstone } from './db'
 
 type Change = { uid: string; tbl: string; data: Record<string, unknown> | null; updatedAt: number; deleted: boolean }
-type Reply = { cursor: number; changes: Change[]; more: boolean }
+type Reply = { cursor: number; changes: Change[]; more: boolean; reset?: boolean; coachedBy?: string[] }
 type State = { user: string; server: string; cursor: number; since: number; last: number }
 export type Status = { running: boolean; error: string; last: number; pushed: number; pulled: number }
 
@@ -119,7 +119,7 @@ async function run() {
   const started = Date.now()
   let pushed = 0, pulled = 0
   try {
-    let mine = await collect(state.since), refused = ''
+    let mine = await collect(state.since), refused = '', full = false
     for (const c of [...mine]) { // a photo's image goes up before its record, so another device never sees a record without an image
       if (c.tbl !== 'photos' || c.deleted) continue
       const row = await db.photos.where('uid').equals(c.uid).first()
@@ -130,6 +130,8 @@ async function run() {
     }
     for (const batch of batches(mine)) {
       let r = (await apiPost(a, '/api/sync', { cursor: state.cursor, changes: batch })) as unknown as Reply
+      if (r.coachedBy) setCoachedBy(r.coachedBy)
+      if (r.reset) full = true // our position was ahead of this server (it was rebuilt): it re-sent everything, and we send everything back below
       for (;;) {
         await apply(r.changes, a); pulled += r.changes.length; state.cursor = r.cursor
         if (!r.more) break
@@ -141,7 +143,7 @@ async function run() {
     const sent = new Map(mine.filter((c) => c.deleted).map((c) => [c.uid, c.updatedAt]))
     const done = (await db.syncTombstones.toArray()).filter((t: Tombstone) => sent.get(t.uid) === t.updatedAt).map((t) => t.uid)
     await db.syncTombstones.bulkDelete(done)
-    state.since = started; state.last = Date.now()
+    state.since = full ? 0 : started; state.last = Date.now() // after a reset, the next round sends every local row
     save(state)
     setStatus({ running: false, last: state.last, pushed, pulled, error: refused ? `A photo was not sent: ${refused}` : '' })
   } catch (e) {

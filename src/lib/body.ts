@@ -89,6 +89,21 @@ export function ageOn(birthDate: string | undefined, on: Date): number | null {
   return a >= 0 && a < 120 ? a : null
 }
 
+/** Why a birth date cannot be right, or null. Empty is fine (it is optional). It must be a real calendar date, not in the future, and give an age of 10 to 100. */
+export function birthDateError(s: string | undefined, today: string): string | null {
+  if (!s) return null
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s)
+  if (!m) return 'Enter the full date: day, month and year.'
+  const y = +m[1], mo = +m[2], d = +m[3]
+  const dt = new Date(y, mo - 1, d, 12)
+  if (y < 1900 || dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return y < 1900 ? 'Check the year.' : 'That date does not exist.'
+  if (s > today) return 'A birth date cannot be in the future.'
+  const age = ageOn(s, parseDate(today))
+  if (age === null || age > 100) return 'Check the year: that makes you over 100.'
+  if (age < 10) return 'The app is for ages 10 and up.'
+  return null
+}
+
 /** 7-day trailing average (the "trend" weight). */
 export function weightTrend(ws: BodyWeight[]) {
   const s = [...ws].sort((a, b) => a.date.localeCompare(b.date))

@@ -160,6 +160,7 @@ const SECTIONS: Section[] = [
       { k: 'list', t: [
         'Usual = the average of your last 14 days that have that number. Days without food logged (under 1,000 kcal) are left out of food numbers; days without a workout are left out of training numbers.',
         'Rank = where the day sits among the last 30 days with that number (needs at least 5).',
+        'Each day is checked against the goals it had. Changing a goal counts from the day you change it; earlier days keep theirs. Days from before this was added use your current goals.',
         'Colour: fat above your limit is flagged; protein, water and steps are fine at 90% of target or more; calories and carbs within 10% of target.',
         'Active calories burned = lifting estimate + cardio + steps estimate (the same estimates used elsewhere in the app).',
         'Tomorrow\'s food: your targets stay as they are. Fat over: stay at or under the limit, nothing to make up. Protein under 90%: spread it across meals. Calories over 7% or under 15%: do not skip meals or catch up.',

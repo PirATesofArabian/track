@@ -2,7 +2,8 @@ import { useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, DEFAULT_SETTINGS } from '../lib/db'
 import { Btn, Card, Stat } from '../lib/ui'
-import { useExerciseIndex, useProfile, useSettings } from '../lib/hooks'
+import { targetsOn } from '../lib/targets'
+import { useCoached, useExerciseIndex, useProfile, useSettings } from '../lib/hooks'
 import { bodySnapshot, PROTEIN_PER_KG } from '../lib/body'
 import { analyseDay, calcTargets, critiqueTargets, macrosForKcal, proteinTrend, provisionalMaintenance, realMaintenance, type Verdict } from '../lib/foodinsights'
 import { e1rmSlope, finished, sessionsByExercise } from '../lib/perf'
@@ -15,6 +16,7 @@ const TONE = { good: 'border-lime-400/60', warn: 'border-amber-400/70', info: 'b
 
 export function FoodInsights({ date }: { date: string }) {
   const profile = useProfile(), s = useSettings(), idx = useExerciseIndex()
+  const coached = useCoached()
   const logs = useLiveQuery(() => db.foodLog.toArray(), []) ?? []
   const weights = useLiveQuery(() => db.bodyWeight.toArray(), []) ?? []
   const meas = useLiveQuery(() => db.measurements.toArray(), []) ?? []
@@ -34,12 +36,12 @@ export function FoodInsights({ date }: { date: string }) {
     const rate = snap.rate?.kgPerWeek ?? null
     return {
       snap, maint, early, trainingDates,
-      day: analyseDay({ logs, date, today, weightKg: snap.kg, kcalTarget: s.kcal, maintenanceKcal: tdee, proteinRangeGPerKg: PROTEIN_PER_KG[profile.goal], trainingDay: trainingDates.has(date) }),
-      trend: proteinTrend({ logs, today, days, proteinTargetG: s.p, trainingDates }),
+      day: analyseDay({ logs, date, today, weightKg: snap.kg, kcalTarget: targetsOn(s, date).kcal, maintenanceKcal: tdee, proteinRangeGPerKg: PROTEIN_PER_KG[profile.goal], trainingDay: trainingDates.has(date) }),
+      trend: proteinTrend({ logs, today, days, proteinTargetG: s.p, proteinTargetOn: (x) => targetsOn(s, x).p, trainingDates }),
       calc: calcTargets(snap.energy ? { targetKcal: snap.energy.targetKcal, protein: snap.energy.protein } : null, snap.kg),
       critique: critiqueTargets({ targets: { kcal: s.kcal, p: s.p }, tdee: snap.energy?.tdee ?? null, weightKg: snap.kg, rateKgPerWeek: rate, goal: profile.goal, experience: profile.experience, liftRates: slopes }),
     }
-  }, [logs, weights, meas, workouts, profile, s.kcal, s.p, date, days, idx, today])
+  }, [logs, weights, meas, workouts, profile, s, date, days, idx, today])
 
   async function setTargets(patch: Partial<{ kcal: number; p: number }>) {
     const before = (await db.settings.get(1)) ?? DEFAULT_SETTINGS
@@ -126,15 +128,15 @@ export function FoodInsights({ date }: { date: string }) {
       </Card>
 
       <Card className="space-y-3">
-        <div className="flex items-center justify-between"><h3 className="font-semibold">Are your targets right?</h3>{d.calc && <Btn variant="ghost" className="!h-8 text-xs" onClick={useCalculated}>Use calculated</Btn>}</div>
+        <div className="flex items-center justify-between"><h3 className="font-semibold">Are your targets right?</h3>{d.calc && !coached.length && <Btn variant="ghost" className="!h-8 text-xs" onClick={useCalculated}>Use calculated</Btn>}</div>
         {d.calc && <p className="text-xs text-zinc-400">Calculated for your goal: {fmtInt(d.calc.kcal)} kcal · P {d.calc.p} · C {d.calc.c} · F {d.calc.f} g · fibre {d.calc.fib} g{d.calc.waterMl ? ` · water ${fmtInt(d.calc.waterMl)} ml` : ''}</p>}
         {!d.critique.length && <p className="text-sm text-zinc-500">Needs a weigh-in and your profile (Body tab) to judge.</p>}
         {d.critique.map((c) => (
           <div key={c.id} className={`border-l-2 pl-3 space-y-1 ${TONE[c.tone]}`}>
             <p className="text-sm font-medium">{c.title}</p>
             <p className="text-xs text-zinc-400">{c.body}</p>
-            {c.suggestKcal && c.suggestKcal !== s.kcal && <Btn variant="ghost" className="!h-8 text-xs" onClick={() => setTargets({ kcal: c.suggestKcal })}>Set {fmtInt(c.suggestKcal)} kcal</Btn>}
-            {c.suggestProteinG && c.suggestProteinG !== s.p && <Btn variant="ghost" className="!h-8 text-xs" onClick={() => setTargets({ p: c.suggestProteinG })}>Set {c.suggestProteinG} g protein</Btn>}
+            {!coached.length && c.suggestKcal && c.suggestKcal !== s.kcal && <Btn variant="ghost" className="!h-8 text-xs" onClick={() => setTargets({ kcal: c.suggestKcal })}>Set {fmtInt(c.suggestKcal)} kcal</Btn>}
+            {!coached.length && c.suggestProteinG && c.suggestProteinG !== s.p && <Btn variant="ghost" className="!h-8 text-xs" onClick={() => setTargets({ p: c.suggestProteinG })}>Set {c.suggestProteinG} g protein</Btn>}
           </div>
         ))}
       </Card>

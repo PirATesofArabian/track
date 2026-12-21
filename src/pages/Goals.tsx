@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type GoalRec } from '../lib/db'
-import { useExerciseIndex, useProfile } from '../lib/hooks'
+import { useCoached, useExerciseIndex, useProfile } from '../lib/hooks'
 import { buildExerciseIndex, sessionsByExercise } from '../lib/perf'
 import { weightTrend } from '../lib/body'
 import { deficitNow } from '../lib/science'
@@ -18,6 +18,7 @@ export function GoalsView() {
   const data = useLiveQuery(async () => ({ workouts: await db.workouts.toArray(), weights: await db.bodyWeight.toArray(), goals: await db.goals.toArray(), routines: await db.routines.toArray(), logs: await db.foodLog.toArray(), measurements: await db.measurements.toArray() }), [])
   const [sheet, setSheet] = useState<GoalRec | 'new' | null>(null)
   const [restDays, setRestDays] = useState(90)
+  const coached = useCoached()
   const map = useMemo(() => (data ? sessionsByExercise(data.workouts, idx) : new Map()), [data, idx])
   if (!data) return <Empty>Loading…</Empty>
   const perWeek = data.routines.reduce((a, r) => a + r.days.reduce((b, d) => b + d.weekdays.length, 0), 0) || profile.trainingDays || null
@@ -48,7 +49,7 @@ export function GoalsView() {
             <div key={g.id} className="space-y-1.5">
               <div className="flex items-start justify-between gap-2">
                 <div><p className="text-sm font-medium">{name}</p><p className="text-xs text-zinc-500">{p.start !== null ? `${round1(p.start)} → ` : ''}{g.targetValue} {unit}{g.targetDate ? ` by ${prettyDate(g.targetDate, { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}</p></div>
-                <div className="flex gap-2 shrink-0"><button className="text-xs text-lime-400 h-8" onClick={() => setSheet(g)}>Edit</button><button className="text-xs text-red-400 h-8" onClick={() => deleteWithUndo(db.goals, g.id!, 'Goal deleted')}>Delete</button></div>
+                {coached.length > 0 && g.kind === 'body_weight' ? <span className="text-[11px] text-zinc-500 shrink-0">set by {coached[0]}</span> : <div className="flex gap-2 shrink-0"><button className="text-xs text-lime-400 h-8" onClick={() => setSheet(g)}>Edit</button><button className="text-xs text-red-400 h-8" onClick={() => deleteWithUndo(db.goals, g.id!, 'Goal deleted')}>Delete</button></div>}
               </div>
               <Bar value={p.fraction ?? 0} max={1} />
               <p className="text-xs text-zinc-400">

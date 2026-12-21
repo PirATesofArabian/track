@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type EventKind, type PainArea, type PainRec } from '../lib/db'
-import { useExerciseIndex, useSettings } from '../lib/hooks'
+import { useCoached, useExerciseIndex, useSettings } from '../lib/hooks'
 import { Btn, Card, Chips, Empty, Field, Sheet, TextInput, inputCls } from '../lib/ui'
 import { EVENT_KINDS, EVENT_NAME, PAIN_AREAS, PAIN_NAME, RED_FLAGS, MAX_EVENT_DAYS, type Change } from '../lib/adaptive'
 import { PlanError, addEvent, addPain, addMemory, applyDecision, editMemory, keepDecision, looksLikeMemory, useAdaptive } from '../lib/adaptiveStore'
@@ -13,6 +13,7 @@ export function PlanView() {
   const a = useAdaptive()
   const idx = useExerciseIndex()
   const settings = useSettings()
+  const coached = useCoached()
   const [picked, setPicked] = useState<Set<string> | null>(null)
   const [busy, setBusy] = useState(false)
   const [sheet, setSheet] = useState<'event' | 'pain' | null>(null)
@@ -21,7 +22,7 @@ export function PlanView() {
   const [err, setErr] = useState('')
 
   if (!a) return <Empty>Loading…</Empty>
-  const d = a.decision
+  const d = a.decision && coached.length ? { ...a.decision, changes: a.decision.changes.filter((c) => c.kind !== 'calories' && c.kind !== 'protein') } : a.decision
   const sel = picked ?? new Set(d?.changes.map((c) => c.id) ?? [])
   const toggle = (id: string) => { const s = new Set(sel); s.has(id) ? s.delete(id) : s.add(id); setPicked(s) }
   const settled = !!a.record
@@ -68,6 +69,7 @@ export function PlanView() {
         {d && !settled && d.changes.map((c) => <ChangeRow key={c.id} c={c} on={sel.has(c.id)} toggle={() => toggle(c.id)} />)}
         {d && !settled && d.holds.slice(d.changes.length === 0 ? 1 : 0).map((h, i) => <p key={i} className="text-xs text-zinc-500">{h.reason}</p>)}
         {d && d.notes.map((n, i) => <p key={i} className="text-xs text-zinc-500">{n}</p>)}
+        {coached.length > 0 && <p className="text-xs text-zinc-500">Calories and protein are set by {coached.join(', ')}, so this review does not change them.</p>}
         {d && !settled && (
           <div className="flex gap-2">
             <Btn className="flex-1" disabled={busy || sel.size === 0} onClick={apply}>Apply {sel.size || ''}</Btn>

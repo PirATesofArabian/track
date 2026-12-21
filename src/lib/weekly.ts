@@ -81,6 +81,8 @@ export type WeeklyInput = {
   measurements: Measurement[]
   goals: GoalRec[]
   targets: { kcal: number | null; proteinG: number | null }
+  /** The targets a given day had. Without it every day is judged against `targets`. */
+  targetsOn?: (date: string) => { kcal: number | null; proteinG: number | null }
   ownTargets: boolean
   fatLoss: boolean
   planned: number | null
@@ -133,10 +135,12 @@ export function buildWeeklyReport(r: WeeklyInput): WeeklyReport {
   const days7 = Array.from({ length: 7 }, (_, i) => shiftDate(a, i))
   const logged = days7.filter((d) => (D.get(d)?.kcal ?? 0) >= MIN_FOOD_KCAL)
   const kT = r.targets.kcal || null, pT = r.targets.proteinG || null
-  const kcalOk = (d: string) => (kT ? Math.abs(D.get(d)!.kcal / kT - 1) <= KCAL_TOL : null)
-  const protOk = (d: string) => (pT ? D.get(d)!.p >= pT * PROTEIN_OK : null)
+  const kOn = (d: string) => (r.targetsOn ? r.targetsOn(d).kcal : r.targets.kcal) || null, pOn = (d: string) => (r.targetsOn ? r.targetsOn(d).proteinG : r.targets.proteinG) || null
+  const kcalOk = (d: string) => { const t = kOn(d); return t ? Math.abs(D.get(d)!.kcal / t - 1) <= KCAL_TOL : null }
+  const protOk = (d: string) => { const t = pOn(d); return t ? D.get(d)!.p >= t * PROTEIN_OK : null }
   const calorieDays = kT ? logged.filter((d) => kcalOk(d)).length : null
   const proteinDays = pT ? logged.filter((d) => protOk(d)).length : null
+  const kAim = (ds: string[]) => (ds.length ? mean(ds.map((d) => kOn(d) ?? kT ?? 0)) : kT) // average calorie target over those days
 
   // weights: last reading per day
   const wByDay = new Map<string, number>()
@@ -263,7 +267,7 @@ export function buildWeeklyReport(r: WeeklyInput): WeeklyReport {
     const kAvg = mean(logged.map((d) => D.get(d)!.kcal))!
     q = {
       proteinAvg: Math.round(mean(logged.map((d) => D.get(d)!.p))!), proteinTarget: pT, proteinPerKg: R ? g1(mean(logged.map((d) => D.get(d)!.p))! / R) : null,
-      loggedDays: logged.length, calorieAvg: Math.round(kAvg), calorieDays, caloriePct: kT ? Math.round((kAvg / kT - 1) * 100) : null,
+      loggedDays: logged.length, calorieAvg: Math.round(kAvg), calorieDays, caloriePct: kT ? Math.round((kAvg / (kAim(logged) || kT) - 1) * 100) : null,
       meals, mealAim: R ? Math.round(R * MEAL_G_PER_KG) : null, fibreAvg: Math.round(mean(logged.map((d) => D.get(d)!.fib))!), fibreAim: Math.round((kAvg / 1000) * 14),
       carbsTraining: carbsPerKg(logged.filter((d) => trainDays.has(d))), carbsRest: carbsPerKg(logged.filter((d) => !trainDays.has(d))),
     }
@@ -283,7 +287,7 @@ export function buildWeeklyReport(r: WeeklyInput): WeeklyReport {
     const m = [...lightMeals].sort((x, y) => x.avgG - y.avgG)[0]
     findings.push({ id: 'meal-protein', label: 'established', title: `Protein is light at ${m.meal}`, saw: `${m.meal.charAt(0).toUpperCase()}${m.meal.slice(1)} averaged ${m.avgG} g of protein. About ${q.mealAim} g a meal (0.4 g per kg) is the aim.`, why: 'Spreading protein over the day helps it build muscle.', evidence: ['Science: day analysis'] })
   }
-  const fuel = fuelPattern(all, D, kT, a, s, idx)
+  const fuel = fuelPattern(all, D, kT, a, s, idx, kOn)
   if (fuel) findings.push(fuel)
 
   // actions (max 3)
@@ -308,7 +312,7 @@ export function buildWeeklyReport(r: WeeklyInput): WeeklyReport {
   if (q?.carbsTraining != null && q.carbsTraining < 4 && enough.training)
     add({ id: 'training-carbs', title: 'Move some carbs to your training days', titleHi: 'Training wale din carbs thode badhao', detail: `Training days were at ${q.carbsTraining} g per kg. Shift carbs from rest days so the total calories stay the same.`, checkText: 'Training day carbs at 4 g per kg or more.', check: { kind: 'trainingCarbs', minGPerKg: 4 } })
 
-  const lastWeek = r.previousActions?.length ? r.previousActions.map((x) => gradeAction(x, { week, D, logged, pT, kT, weightNow: R, logs: r.logs, idx })) : null
+  const lastWeek = r.previousActions?.length ? r.previousActions.map((x) => gradeAction(x, { week, D, logged, pT, kT, kOn, pOn, weightNow: R, logs: r.logs, idx })) : null
   const pillars = { training: pillarTraining(week.length, r.planned), nutrition: pillarNutrition(enough.food, pT, q?.proteinAvg ?? null, calorieDays, logged.length), body: pillarBody(K, r.fatLoss, cnt(a), cnt(shiftDate(a, -7))) }
   const verdict = verdictOf(pillars, actions)
 
@@ -350,7 +354,7 @@ function countRecords(all: Workout[], idx: ExIndex, from: string, to: string) {
   return { count, exercises: hit.size }
 }
 
-function fuelPattern(all: Workout[], D: Map<string, DayTot>, kT: number | null, a: string, o: string, idx: ExIndex): Finding | null {
+function fuelPattern(all: Workout[], D: Map<string, DayTot>, kT: number | null, a: string, o: string, idx: ExIndex, kOn: (d: string) => number | null): Finding | null {
   if (!kT) return null
   const from = shiftDate(a, -49)
   const last = new Map<string, number>()
@@ -365,9 +369,9 @@ function fuelPattern(all: Workout[], D: Map<string, DayTot>, kT: number | null, 
       last.set(ex.key, v)
     }
     if (w.date < from || w.date >= o || !compared) continue
-    const f = D.get(shiftDate(w.date, -1))?.kcal ?? 0
+    const eve = shiftDate(w.date, -1), f = D.get(eve)?.kcal ?? 0
     if (f < MIN_FOOD_KCAL) continue
-    const bucket = f >= kT * 0.95 ? A : B
+    const bucket = f >= (kOn(eve) ?? kT) * 0.95 ? A : B
     bucket.n++
     if (matched) bucket.done++
   }
@@ -382,7 +386,7 @@ function fuelPattern(all: Workout[], D: Map<string, DayTot>, kT: number | null, 
   }
 }
 
-function gradeAction(x: Action, c: { week: Workout[]; D: Map<string, DayTot>; logged: string[]; pT: number | null; kT: number | null; weightNow: number | null; logs: FoodEntry[]; idx: ExIndex }): Graded {
+function gradeAction(x: Action, c: { week: Workout[]; D: Map<string, DayTot>; logged: string[]; pT: number | null; kT: number | null; kOn: (d: string) => number | null; pOn: (d: string) => number | null; weightNow: number | null; logs: FoodEntry[]; idx: ExIndex }): Graded {
   const n = x.check
   switch (n.kind) {
     case 'sessions': return { title: x.title, done: c.week.length >= n.min, result: `${c.week.length} of ${n.min} sessions` }
@@ -395,11 +399,11 @@ function gradeAction(x: Action, c: { week: Workout[]; D: Map<string, DayTot>; lo
       return { title: x.title, done: k >= n.days, result: `${k} of ${n.days} days` }
     }
     case 'proteinDays': {
-      const k = c.pT ? c.logged.filter((d) => c.D.get(d)!.p >= c.pT! * PROTEIN_OK).length : 0
+      const k = c.pT ? c.logged.filter((d) => c.D.get(d)!.p >= (c.pOn(d) ?? c.pT!) * PROTEIN_OK).length : 0
       return { title: x.title, done: k >= n.min, result: `Reached on ${k} ${plural(k, 'day')}` }
     }
     case 'calorieDays': {
-      const k = c.kT ? c.logged.filter((d) => Math.abs(c.D.get(d)!.kcal / c.kT! - 1) <= KCAL_TOL).length : 0
+      const k = c.kT ? c.logged.filter((d) => Math.abs(c.D.get(d)!.kcal / (c.kOn(d) ?? c.kT!) - 1) <= KCAL_TOL).length : 0
       return { title: x.title, done: k >= n.min, result: `${k} of ${n.min} days` }
     }
     case 'trainingCarbs': {

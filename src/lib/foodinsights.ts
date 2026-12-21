@@ -119,7 +119,7 @@ export function provisionalMaintenance(logs: FoodEntry[], trend: TrendPt[], toda
 }
 
 // ── Protein trend (O) ──
-export function proteinTrend(a: { logs: FoodEntry[]; today: string; days: number; proteinTargetG: number | null; trainingDates: Set<string> }) {
+export function proteinTrend(a: { logs: FoodEntry[]; today: string; days: number; proteinTargetG: number | null; proteinTargetOn?: (date: string) => number | null; trainingDates: Set<string> }) {
   const from = shiftDate(a.today, -(a.days - 1))
   const logs = a.logs.filter((e) => e.date >= from && e.date <= a.today)
   const tot = dayTotals(logs)
@@ -135,7 +135,7 @@ export function proteinTrend(a: { logs: FoodEntry[]; today: string; days: number
   for (const e of logs) byFood.set(e.name, (byFood.get(e.name) ?? 0) + e.p)
   return {
     days: a.days, loggedDays: full.length, avg,
-    proteinHitDays: a.proteinTargetG === null ? 0 : full.filter((d) => d.proteinG >= a.proteinTargetG!).length,
+    proteinHitDays: a.proteinTargetG === null ? 0 : full.filter((d) => d.proteinG >= (a.proteinTargetOn?.(d.date) ?? a.proteinTargetG!)).length,
     proteinTraining: mean(full.filter((d) => a.trainingDates.has(d.date)).map((d) => d.proteinG)),
     proteinRest: mean(full.filter((d) => !a.trainingDates.has(d.date)).map((d) => d.proteinG)),
     series,

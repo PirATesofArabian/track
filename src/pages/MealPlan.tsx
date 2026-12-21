@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type FoodEntry } from '../lib/db'
 import { useSettings } from '../lib/hooks'
+import { targetsOn } from '../lib/targets'
 import { customToItem, loadFoods, unitLabel, formatAmount, type FoodItem } from '../data/foodDb'
 import { BUDGET_HELP, BUDGET_LABEL, MEAL_NOW, SETTING_HELP, SETTING_LABEL, MAIN_DISH, closeGap, daySplit, eatNext, eggRoom, MEAL_TIME, nextMeal, planDay, smartSearch, repeatBlocker, totalOf, withPairs, generatePlan, groceryList, groceryText, habits, hydrate, loadPrefs, loggedPlan, loggedTotals, menuVerdict, MIN_LOGGED_DAYS, savePrefs, sumN, type Budget, type Diet, type LoggedPlan, type Meal, type Portion, type Setting, type StoredPlan } from '../lib/mealplan'
 import { mondayOfDate } from '../lib/adaptive'
@@ -104,7 +105,7 @@ function NextMealCard({ plan, rem, today }: { plan: NonNullable<ReturnType<typeo
 
 /** What is left of today's calories and macros, and foods and amounts that would close the gap. */
 export function LeftToday({ date }: { date: string }) {
-  const s = useSettings()
+  const s = targetsOn(useSettings(), date)
   const { map } = useFoodMap()
   const logs = useLiveQuery(() => db.foodLog.toArray(), []) ?? []
   const today = todayStr()

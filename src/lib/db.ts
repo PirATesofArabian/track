@@ -1,6 +1,8 @@
 import Dexie, { type EntityTable } from 'dexie'
 import type { Exercise } from '../data/exerciseDb'
 import { findByName } from '../data/exerciseDb'
+import { historyAfter } from './targets'
+import { todayStr } from './util'
 
 export type SetType = 'working' | 'warmup' | 'backoff' | 'drop'
 export type WSet = {
@@ -57,9 +59,15 @@ export type PlanDay = { name: string; focus?: string; weekdays: number[]; exerci
 export type Routine = { id?: number; name: string; description?: string; days: PlanDay[] }
 
 export type BodyWeight = { id?: number; date: string; kg: number; note?: string }
+/** A body-composition (BCA) report typed in from a scale or clinic printout. Every field is optional; see lib/bca.ts for the ranges. */
+export type Bca = {
+  weightKg?: number; bodyFatPct?: number; skeletalMuscleKg?: number; fatMassKg?: number; visceralFat?: number
+  bodyWaterPct?: number; bmr?: number; metabolicAge?: number; boneMassKg?: number; device?: string
+}
 export type Measurement = {
   id?: number
   date: string
+  bca?: Bca // present on a report entry; its body fat % is also copied to bodyFatPct, which the Body tab already uses
   waistCm?: number | null
   neckCm?: number | null
   hipCm?: number | null
@@ -90,6 +98,17 @@ export type ActivityLog = {
 
 export type Goal = 'hypertrophy' | 'strength_hypertrophy' | 'strength' | 'fat_loss' | 'recomposition' | 'general_fitness'
 export type DailyActivity = 'sitting' | 'mixed' | 'on_feet' | 'physical'
+/** What a client tells their coach about themselves (Account → About me). Typed by the client; the coach never fills it in. Kept inside the profile, so it syncs with it. */
+export type Intake = {
+  eating?: 'nonveg' | 'egg' | 'veg' | 'vegan'
+  lunch?: 'home' | 'order' | 'canteen' | 'varies'
+  access?: 'gym' | 'home' | 'none'
+  injuries?: string
+  health?: string
+  avoid?: string
+  wants?: string
+  at?: string // the date it was last saved
+}
 export type Profile = {
   id: 1
   sex: 'male' | 'female' | 'unspecified'
@@ -101,8 +120,11 @@ export type Profile = {
   trainingDays?: number
   sessionMinutes?: number
   experience: 'beginner' | 'intermediate' | 'advanced'
+  intake?: Intake
 }
-export type Settings = { id: 1; kcal: number; p: number; c: number; f: number; waterGoal: number; stepGoal: number; seededPlan?: boolean }
+/** Targets that were in force from `from` (a date) until the next step. See targets.ts. */
+export type TargetStep = { from: string; kcal: number; p: number; c: number; f: number; waterGoal: number; stepGoal: number }
+export type Settings = { id: 1; kcal: number; p: number; c: number; f: number; waterGoal: number; stepGoal: number; seededPlan?: boolean; history?: TargetStep[] }
 export type Water = { date: string; ml: number }
 
 // ── Pro-feature tables ──
@@ -284,6 +306,17 @@ for (const name of SYNC_TABLES) {
   })
   /* eslint-enable @typescript-eslint/no-explicit-any */
 }
+
+// A change to any target is recorded from today only: earlier days keep the targets they had. An Undo or an import carries its own history and is left alone.
+/* eslint-disable @typescript-eslint/no-explicit-any */
+db.settings.hook('updating', function (mods: any, _pk: any, obj: any, trans: any) {
+  if (trans?.remote) return
+  // A row that arrives with a different history than the stored one (Undo, import) carries its own: leave it. Otherwise record the change.
+  if (JSON.stringify('history' in mods ? mods.history : obj.history) !== JSON.stringify(obj.history)) return
+  const h = historyAfter(obj, { ...obj, ...mods }, todayStr())
+  return h ? { history: h } : undefined
+})
+/* eslint-enable @typescript-eslint/no-explicit-any */
 
 /**
  * A backup holds custom foods and exercises under small ids (custom-1, custom:2). Two devices restoring or creating those would

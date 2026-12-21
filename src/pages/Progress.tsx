@@ -19,8 +19,6 @@ import { PlanView } from './PlanView'
 import { GoalsView } from './Goals'
 import { BadgesView, WrappedView } from './Achievements'
 import { Link, useSearchParams } from 'react-router-dom'
-import { lastSynced, syncNow, useSyncStatus } from '../lib/sync'
-import { adminUsers, authenticate, getAccount, signOut, type Account, type AdminUser } from '../lib/account'
 
 const prValue = (p: PR) => (p.type === 'reps' || p.type === 'session_reps' ? `${p.value} reps` : p.type === 'duration' ? fmtDuration(p.value) : p.type === 'distance' ? `${fmtInt(p.value)} m` : `${fmtKg(Math.round(p.value * 10) / 10)} kg`)
 const STALL_NAME: Record<string, string> = { break: 'Break', frequency: 'Frequency', effort: 'Effort', volume: 'Volume', variation: 'Variation', same_load: 'Same load', deload: 'Deload', rep_range: 'Rep range' }
@@ -54,7 +52,7 @@ export default function ProgressPage() {
       {tab === 'wrapped' && <WrappedView />}
       {tab === 'lifts' && <Lifts map={map} idx={idx} prs={prs} today={today} weights={weights} />}
       {tab === 'records' && <Records prs={prs} idx={idx} />}
-      {tab === 'data' && <><AccountCard /><Data /></>}
+      {tab === 'data' && <Data />}
     </div>
   )
 }
@@ -264,74 +262,6 @@ function Records({ prs, idx }: { prs: PR[]; idx: ReturnType<typeof useExerciseIn
 const blobToUrl = (b: Blob) => new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result as string); r.onerror = rej; r.readAsDataURL(b) })
 const urlToBlob = async (u: string) => (await fetch(u)).blob()
 
-function AccountCard() {
-  const [acct, setAcct] = useState<Account | null>(getAccount())
-  const [mode, setMode] = useState<'login' | 'register'>('login')
-  const [server, setServer] = useState(() => localStorage.getItem('tracker-server') ?? '')
-  const [user, setUser] = useState('')
-  const [pw, setPw] = useState('')
-  const [err, setErr] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [users, setUsers] = useState<AdminUser[] | null>(null)
-  const sync = useSyncStatus()
-  const when = (t: number) => (t ? new Date(t).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'not yet')
-  async function go() {
-    setBusy(true); setErr('')
-    try {
-      const a = await authenticate(mode, server, user, pw)
-      localStorage.setItem('tracker-server', server.trim())
-      setAcct(a); setPw(''); void syncNow()
-    } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
-  }
-  async function loadUsers() {
-    if (!acct) return
-    setErr('')
-    try { setUsers(await adminUsers(acct)) } catch (e) { setErr((e as Error).message) }
-  }
-  const day = (s: number | null) => (s ? new Date(s * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : 'never')
-  return (
-    <Card className="space-y-2">
-      <h3 className="font-semibold">Account</h3>
-      {acct ? (
-        <>
-          <p className="text-sm">Signed in as <b>{acct.username}</b>{acct.isAdmin ? ' (admin)' : ''} <span className="text-xs text-zinc-500">· {acct.server || 'this address'}</span></p>
-          <p className="text-xs text-zinc-500">Your data is kept on this device and synced to your server. If the same entry was changed on two devices, the later edit wins. Progress photos are sent to your server too, one file each.</p>
-          <Btn className="w-full" disabled={sync.running} onClick={() => void syncNow()}>{sync.running ? 'Syncing…' : 'Sync now'}</Btn>
-          <p className={`text-xs ${sync.error ? 'text-red-400' : 'text-zinc-500'}`}>{sync.error || `Last synced: ${when(sync.last || lastSynced())}${sync.last && !sync.running ? ` · sent ${sync.pushed}, received ${sync.pulled}` : ''}`}</p>
-          {acct.isAdmin && (
-            <div className="space-y-1">
-              <Btn variant="ghost" className="w-full" onClick={loadUsers}>{users ? 'Refresh users' : 'Show users'}</Btn>
-              {err && <p className="text-xs text-red-400">{err}</p>}
-              {users && (
-                <div className="rounded-xl border border-zinc-800 divide-y divide-zinc-800 text-sm">
-                  {users.map((u) => (
-                    <div key={u.username} className="px-3 py-2 flex justify-between gap-3">
-                      <span>{u.username}{u.isAdmin ? <span className="text-xs text-lime-400"> admin</span> : ''}</span>
-                      <span className="text-xs text-zinc-500 text-right">joined {day(u.createdAt)} · last in {day(u.lastLogin)} · {u.sessions} signed in</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <p className="text-[11px] text-zinc-600">To reset a password or remove a user, use the server commands on the Pi (passwd, deluser).</p>
-            </div>
-          )}
-          <Btn variant="ghost" className="w-full" onClick={async () => { await signOut(); setAcct(null); setUsers(null) }}>Sign out</Btn>
-        </>
-      ) : (
-        <>
-          <p className="text-xs text-zinc-500">Optional. Your own Raspberry Pi server. The app works fully without it.</p>
-          <Chips value={mode} onChange={(m: 'login' | 'register') => { setMode(m); setErr('') }} options={[{ v: 'login', label: 'Sign in' }, { v: 'register', label: 'Create account' }]} />
-          <input className={inputCls} placeholder="Server, e.g. 192.168.1.13:8787 (empty if the Pi serves this app)" autoCapitalize="none" value={server} onChange={(e) => setServer(e.target.value)} />
-          <input className={inputCls} placeholder="Username" autoCapitalize="none" autoComplete="username" value={user} onChange={(e) => setUser(e.target.value)} />
-          <input className={inputCls} type="password" placeholder={mode === 'register' ? 'Password (8+ characters)' : 'Password'} autoComplete={mode === 'register' ? 'new-password' : 'current-password'} value={pw} onChange={(e) => setPw(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && user && pw && go()} />
-          {err && <p className="text-xs text-red-400">{err}</p>}
-          <Btn className="w-full" disabled={busy || !user || !pw} onClick={go}>{busy ? 'Please wait…' : mode === 'register' ? 'Create account' : 'Sign in'}</Btn>
-        </>
-      )}
-    </Card>
-  )
-}
-
 function Data() {
   async function exportAll() {
     const data: Record<string, unknown> = { _app: 'gym-food-tracker', _version: 2, _exported: new Date().toISOString() }
@@ -378,6 +308,7 @@ function Data() {
         <input type="file" accept="application/json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) addNotes(f) }} />
       </label>
       <Link to="/how" className="h-11 rounded-[.875rem] bg-zinc-800 text-sm flex items-center justify-center">How every number is calculated</Link>
+      <Link to="/account" className="h-11 rounded-[.875rem] bg-zinc-800 text-sm flex items-center justify-center">Account, sync and coaching</Link>
     </Card>
   )
 }

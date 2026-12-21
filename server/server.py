@@ -9,6 +9,7 @@
   python3 server/server.py users             list users (A = admin)
   python3 server/server.py serve             run the server (default)
 
+A user can share their data with another user (a coach) in the app: read-only, revocable, never photos (see COACH_TABLES).
 People can create their own account in the app. A taken name is refused with a note to contact the admin.
 On first start, if there is no admin, one called "admin" is created with a random password, printed once.
 It also serves the built app (../dist) so the app and the API share one origin.
@@ -18,6 +19,7 @@ PHOTO_DIR (server/data/photos), PHOTO_QUOTA_MB (500 per account),
 SIGNUP (1; set 0 to close sign-up), ADMIN_CONTACT (text shown when a name is taken), ADMIN_PASSWORD (first-run admin password).
 """
 import getpass
+import datetime
 import hashlib
 import hmac
 import json
@@ -32,7 +34,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 HOST = os.environ.get('HOST', '0.0.0.0')
@@ -50,6 +52,18 @@ PHOTO_DIR = Path(os.environ.get('PHOTO_DIR', DB_PATH.parent / 'photos'))
 MAX_PHOTO = 10 * 1024 * 1024  # the app saves about 0.3 MB per photo (1440 px JPEG)
 PHOTO_QUOTA = int(os.environ.get('PHOTO_QUOTA_MB', '500')) * 1024 * 1024  # per account
 PHOTO_RE = re.compile(r'^/api/photo/([A-Za-z0-9_-]{1,64})$')
+# What a client who shares with a coach lets that coach read (never photos, notes to self, pain, memories or reports).
+COACH_TABLES = {'workouts', 'foodLog', 'bodyWeight', 'measurements', 'activity', 'water', 'settings', 'profile', 'routines', 'customExercises', 'goals'}
+MAX_SHARES = 20  # people one account can share with
+# What a coach who was given "manage" may set on a client's account, and the range each value must stay in. Everything else is refused.
+TARGET_KEYS = ('kcal', 'p', 'c', 'f', 'waterGoal', 'stepGoal')
+LIMITS = {'kcal': (800, 6000), 'p': (0, 500), 'c': (0, 1000), 'f': (0, 400), 'waterGoal': (500, 10000), 'stepGoal': (0, 60000)}
+GOALS = {'hypertrophy', 'strength_hypertrophy', 'strength', 'fat_loss', 'recomposition', 'general_fitness'}
+LABEL = {'kcal': 'Calories', 'p': 'Protein', 'c': 'Carbs', 'f': 'Fat', 'waterGoal': 'Water', 'stepGoal': 'Steps', 'goal': 'Goal', 'goalKg': 'Weight goal', 'goalDate': 'Weight goal date'}
+DEFAULT_SETTINGS = {'id': 1, 'kcal': 2400, 'p': 150, 'c': 280, 'f': 70, 'waterGoal': 3000, 'stepGoal': 8000}  # the app's own defaults (src/lib/db.ts)
+WEIGHT_GOAL_UID = 'goal:coach-weight'  # the one body-weight goal a coach sets; setting it again edits this record
+DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+MAX_LOG = 200
 MAX_SYNC_BODY = 25 * 1024 * 1024
 MAX_RECORD = 1024 * 1024
 SYNC_PAGE, SYNC_PAGE_BYTES, SYNC_MAX_CHANGES = 300, 3 * 1024 * 1024, 1000
@@ -97,12 +111,36 @@ def connect():
         PRIMARY KEY (user_id, uid)
       );
       CREATE INDEX IF NOT EXISTS records_seq ON records(user_id, seq);
+      CREATE TABLE IF NOT EXISTS shares (
+        client_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        coach_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (client_id, coach_id)
+      );
+      CREATE INDEX IF NOT EXISTS shares_coach ON shares(coach_id);
+      CREATE TABLE IF NOT EXISTS changes (
+        id INTEGER PRIMARY KEY,
+        client_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        at INTEGER NOT NULL,
+        by_user TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        old_vals TEXT NOT NULL,
+        new_vals TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        revert_of INTEGER,
+        reverted_by TEXT,
+        reverted_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS changes_client ON changes(client_id, id);
     """)
     cols = {r['name'] for r in db.execute('PRAGMA table_info(users)')}
     if 'is_admin' not in cols:
         db.execute('ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0')
     if 'last_login' not in cols:
         db.execute('ALTER TABLE users ADD COLUMN last_login INTEGER')
+    if 'level' not in {r['name'] for r in db.execute('PRAGMA table_info(shares)')}:  # 'view': read only. 'manage': the coach also sets goals and targets.
+        db.execute("ALTER TABLE shares ADD COLUMN level TEXT NOT NULL DEFAULT 'view'")
     db.commit()
     return db
 
@@ -220,6 +258,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == '/api/health':
             return self._json(200, {'ok': True})
+        if path in ('/api/shares', '/api/coach/data', '/api/changes'):
+            return self._coach_get(path)
         if path in ('/api/me', '/api/admin/users'):
             db = connect()
             try:
@@ -310,6 +350,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._register()
         if path == '/api/logout':
             return self._logout()
+        if path in ('/api/share', '/api/unshare'):
+            return self._share(path == '/api/share')
+        if path in ('/api/coach/set', '/api/coach/revert'):
+            return self._coach_set(path == '/api/coach/revert')
         self._json(404, {'error': 'Not found.'})
 
     def _open_session(self, db, row):
@@ -407,10 +451,14 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     seq = db.execute('SELECT COALESCE(MAX(seq), 0) FROM records WHERE user_id = ?', (uid_user,)).fetchone()[0]
                     for uid, tbl, blob, ts, deleted in clean:
-                        row = db.execute('SELECT updated_at, tbl FROM records WHERE user_id = ? AND uid = ?', (uid_user, uid)).fetchone()
+                        row = db.execute('SELECT updated_at, tbl, data, deleted FROM records WHERE user_id = ? AND uid = ?', (uid_user, uid)).fetchone()
                         if row is not None and (ts <= row['updated_at'] or row['tbl'] != tbl):
                             rejected.append(uid)  # the server already has an equal or newer edit
                             continue
+                        if tbl in ('settings', 'profile', 'goals') and blob is not None:  # a goal or target the person changed themselves goes in their log too
+                            old = tracked(tbl, json.loads(row['data'])) if row is not None and not row['deleted'] and row['data'] else {}
+                            if old or tbl == 'goals':
+                                log_change(db, uid_user, u['username'], 'self', old, tracked(tbl, json.loads(blob)), now=ts / 1000)
                         seq += 1
                         db.execute('INSERT OR REPLACE INTO records (user_id, uid, tbl, data, updated_at, deleted, seq) VALUES (?,?,?,?,?,?,?)',
                                    (uid_user, uid, tbl, blob, ts, deleted, seq))
@@ -424,6 +472,10 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     db.rollback()
                     raise
+            top = db.execute('SELECT COALESCE(MAX(seq), 0) FROM records WHERE user_id = ?', (uid_user,)).fetchone()[0]
+            reset = cursor > top  # the client has read further than this server has ever written: it is talking to a different or rebuilt database
+            if reset:
+                cursor = 0
             skip, out, size, more, last = set(accepted), [], 0, False, cursor
             def shape(r):
                 return {'uid': r['uid'], 'tbl': r['tbl'], 'data': json.loads(r['data']) if r['data'] is not None else None,
@@ -441,7 +493,122 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 size += len(r['data'] or '')
                 out.append(shape(r))
-            return self._json(200, {'cursor': max(last, cursor), 'changes': out, 'more': more, 'accepted': accepted, 'serverTime': int(time.time() * 1000)})
+            coached = [r[0] for r in db.execute("SELECT c.username FROM shares s JOIN users c ON c.id = s.coach_id WHERE s.client_id = ? AND s.level = 'manage' ORDER BY c.username", (uid_user,))]
+            return self._json(200, {'cursor': max(last, cursor), 'changes': out, 'more': more, 'accepted': accepted, 'reset': reset, 'serverTime': int(time.time() * 1000), 'coachedBy': coached})
+        finally:
+            db.close()
+
+    def _coach_get(self, path):
+        db = connect()
+        try:
+            u = self._user(db)
+            if not u:
+                return self._json(401, {'error': 'Not signed in.'})
+            if path == '/api/shares':
+                mine = [{'name': r[0], 'level': r[1]} for r in db.execute('SELECT c.username, s.level FROM shares s JOIN users c ON c.id = s.coach_id WHERE s.client_id = ? ORDER BY c.username', (u['id'],))]
+                clients = [{'name': r[0], 'level': r[1]} for r in db.execute('SELECT c.username, s.level FROM shares s JOIN users c ON c.id = s.client_id WHERE s.coach_id = ? ORDER BY c.username', (u['id'],))]
+                return self._json(200, {'sharedWith': mine, 'clients': clients})
+            name = clean_name((parse_qs(urlsplit(self.path).query).get('client') or [''])[0])
+            if path == '/api/changes' and not name:  # your own log: what was changed on your goals and targets, and by whom
+                return self._json(200, {'changes': self._log(db, u['id'], False)})
+            row = db.execute('SELECT c.id, s.level FROM users c JOIN shares s ON s.client_id = c.id WHERE c.username = ? AND s.coach_id = ?', (name, u['id'])).fetchone() if name else None
+            if not row:
+                return self._json(403, {'error': 'This person has not shared their data with you.'})
+            if path == '/api/changes':
+                return self._json(200, {'client': name, 'level': row['level'], 'changes': self._log(db, row['id'], row['level'] == 'manage')})
+            marks = ','.join('?' * len(COACH_TABLES))
+            recs = db.execute('SELECT uid, tbl, data, updated_at FROM records WHERE user_id = ? AND deleted = 0 AND tbl IN (%s)' % marks, (row['id'], *sorted(COACH_TABLES))).fetchall()
+            return self._json(200, {'client': name, 'level': row['level'], 'records': [{'uid': r['uid'], 'tbl': r['tbl'], 'data': json.loads(r['data']), 'updatedAt': r['updated_at']} for r in recs]})
+        finally:
+            db.close()
+
+    def _log(self, db, client_id, can_revert):
+        cur = current_values(db, client_id) if can_revert else {}
+        out = []
+        for r in db.execute('SELECT * FROM changes WHERE client_id = ? ORDER BY id DESC LIMIT ?', (client_id, MAX_LOG)):
+            new = json.loads(r['new_vals'])
+            same = all(cur.get(k) == v for k, v in new.items())  # only while those values are still what this change set
+            self_goal = r['kind'] == 'self' and any(k in ('goalKg', 'goalDate') for k in new)  # a person's own goals have their own records: not put back from here
+            out.append({'id': r['id'], 'at': r['at'], 'by': r['by_user'], 'kind': r['kind'], 'summary': r['summary'], 'note': r['note'], 'revertOf': r['revert_of'],
+                        'revertedBy': r['reverted_by'], 'revertedAt': r['reverted_at'], 'canRevert': bool(can_revert and same and not r['reverted_by'] and r['kind'] != 'revert' and not self_goal)})
+        return out
+
+    def _coach_set(self, revert):
+        """A coach with "manage" sets the goal, targets and weight goal on a client's account, or puts a logged change back."""
+        data = self._data
+        if data is None:
+            return self._json(400, {'error': 'Bad request.'})
+        db = connect()
+        try:
+            u = self._user(db)
+            if not u:
+                return self._json(401, {'error': 'Not signed in.'})
+            name = clean_name(str(data.get('client') or ''))
+            row = db.execute('SELECT c.id, s.level FROM users c JOIN shares s ON s.client_id = c.id WHERE c.username = ? AND s.coach_id = ?', (name, u['id'])).fetchone() if name else None
+            if not row or row['level'] != 'manage':
+                return self._json(403, {'error': 'This person has not let you set their goals and targets.'})
+            today = str(data.get('today') or '')
+            try:
+                near = abs((datetime.date.fromisoformat(today) - datetime.date.today()).days) <= 2
+            except ValueError:
+                near = False
+            if not near:
+                today = datetime.date.today().isoformat()
+            note = str(data.get('note') or '')
+            if revert:
+                ch = db.execute('SELECT * FROM changes WHERE id = ? AND client_id = ?', (data.get('id'), row['id'])).fetchone()
+                if not ch or ch['reverted_by'] or ch['kind'] == 'revert':
+                    return self._json(404, {'error': 'There is nothing to put back.'})
+                if any(k in ('goalKg', 'goalDate') for k in json.loads(ch['new_vals'])) and ch['kind'] == 'self':
+                    return self._json(409, {'error': 'That weight goal was theirs. Set the weight goal directly instead.'})
+                cur = current_values(db, row['id'])
+                if any(cur.get(k) != v for k, v in json.loads(ch['new_vals']).items()):
+                    return self._json(409, {'error': 'Those values have changed since. Set them directly instead.'})
+                cid, err = apply_values(db, row['id'], u['username'], json.loads(ch['old_vals']), today, 'revert', note or 'Put back change %d' % ch['id'], ch['id'])
+                if err:
+                    return self._json(400, {'error': err})
+                db.execute('UPDATE changes SET reverted_by = ?, reverted_at = ? WHERE id = ?', (u['username'], int(time.time()), ch['id']))
+                db.commit()
+                return self._json(200, {'ok': True, 'id': cid})
+            vals, err = check_values(data.get('values') if isinstance(data.get('values'), dict) else {})
+            if err or not vals:
+                return self._json(400, {'error': err or 'Nothing to set.'})
+            cid, err = apply_values(db, row['id'], u['username'], vals, today, 'coach', note)
+            if err:
+                return self._json(400, {'error': err})
+            return self._json(200, {'ok': True, 'id': cid})
+        finally:
+            db.close()
+
+    def _share(self, grant):
+        """The client grants or revokes a coach (body: coach, level 'view' or 'manage'). A coach can also drop a client (body: client). Only the client can grant."""
+        data = self._data
+        if data is None:
+            return self._json(400, {'error': 'Bad request.'})
+        db = connect()
+        try:
+            u = self._user(db)
+            if not u:
+                return self._json(401, {'error': 'Not signed in.'})
+            other = clean_name(str(data.get('coach') or data.get('client') or ''))
+            row = db.execute('SELECT id FROM users WHERE username = ?', (other,)).fetchone() if other else None
+            if not row:
+                return self._json(404, {'error': 'There is no user with that name.'})
+            as_client = 'coach' in data
+            client_id, coach_id = (u['id'], row['id']) if as_client else (row['id'], u['id'])
+            if client_id == coach_id:
+                return self._json(400, {'error': 'That is you.'})
+            if grant:
+                if not as_client:
+                    return self._json(400, {'error': 'Only the person sharing can give access.'})
+                if db.execute('SELECT COUNT(*) FROM shares WHERE client_id = ?', (client_id,)).fetchone()[0] >= MAX_SHARES:
+                    return self._json(400, {'error': 'You can share with at most %d people.' % MAX_SHARES})
+                level = 'manage' if data.get('level') == 'manage' else 'view'
+                db.execute('INSERT INTO shares (client_id, coach_id, created_at, level) VALUES (?,?,?,?) ON CONFLICT (client_id, coach_id) DO UPDATE SET level = excluded.level', (client_id, coach_id, int(time.time()), level))
+            else:
+                db.execute('DELETE FROM shares WHERE client_id = ? AND coach_id = ?', (client_id, coach_id))
+            db.commit()
+            return self._json(200, {'ok': True})
         finally:
             db.close()
 
@@ -473,6 +640,142 @@ class Handler(BaseHTTPRequestHandler):
         self._headers(200, ctype, len(data), {'Cache-Control': cache})
         if self.command != 'HEAD':
             self.wfile.write(data)
+
+
+# ───────── the change log: who set which goal or target, and putting it back ─────────
+def tracked(tbl, d):
+    """The values of a record that belong in the change log (targets, the goal, the weight goal); nothing else is logged."""
+    if not isinstance(d, dict):
+        return {}
+    if tbl == 'settings':
+        return {k: d[k] for k in TARGET_KEYS if k in d}
+    if tbl == 'profile':
+        return {'goal': d['goal']} if 'goal' in d else {}
+    if tbl == 'goals' and d.get('kind') == 'body_weight':
+        return {'goalKg': d.get('targetValue'), 'goalDate': d.get('targetDate') or None}
+    return {}
+
+
+def describe(old, new):
+    parts = []
+    for k, v in new.items():
+        o = old.get(k)
+        parts.append('%s %s' % (LABEL[k], v if o is None else '%s → %s' % (o, v)) if o != v else '')
+    return ', '.join(x for x in parts if x)
+
+
+def log_change(db, client_id, by, kind, old, new, note='', revert_of=None, now=None):
+    changed = {k: v for k, v in new.items() if old.get(k) != v}
+    if not changed:
+        return None
+    before = {k: old.get(k) for k in changed}
+    cur = db.execute('INSERT INTO changes (client_id, at, by_user, kind, summary, old_vals, new_vals, note, revert_of) VALUES (?,?,?,?,?,?,?,?,?)',
+                     (client_id, int(now or time.time()), by, kind, describe(before, changed), json.dumps(before), json.dumps(changed), note[:200], revert_of))
+    db.execute('DELETE FROM changes WHERE client_id = ? AND id NOT IN (SELECT id FROM changes WHERE client_id = ? ORDER BY id DESC LIMIT 1000)', (client_id, client_id))
+    return cur.lastrowid
+
+
+def get_record(db, user_id, uid):
+    r = db.execute('SELECT data FROM records WHERE user_id = ? AND uid = ? AND deleted = 0', (user_id, uid)).fetchone()
+    return json.loads(r['data']) if r else None
+
+
+def put_record(db, user_id, uid, tbl, data):
+    """Write a record as a new edit, so every device the person signs in on picks it up. Call inside BEGIN IMMEDIATE."""
+    row = db.execute('SELECT updated_at FROM records WHERE user_id = ? AND uid = ?', (user_id, uid)).fetchone()
+    ts = max(int(time.time() * 1000), row['updated_at'] + 1 if row else 0)
+    seq = db.execute('SELECT COALESCE(MAX(seq), 0) FROM records WHERE user_id = ?', (user_id,)).fetchone()[0] + 1
+    db.execute('INSERT OR REPLACE INTO records (user_id, uid, tbl, data, updated_at, deleted, seq) VALUES (?,?,?,?,?,?,?)',
+               (user_id, uid, tbl, None if data is None else json.dumps(data, separators=(',', ':')), ts, 0 if data is not None else 1, seq))
+
+
+def history_after(old, new, today):
+    """Mirror of historyAfter in src/lib/targets.ts: the new targets count from `today`; earlier days keep theirs."""
+    pick = lambda d: {k: d.get(k) for k in TARGET_KEYS}
+    if pick(old) == pick(new):
+        return old.get('history')
+    before = old.get('history') or [dict(pick(old), **{'from': '0000-00-00'})]
+    return [h for h in before if h['from'] < today] + [dict(pick(new), **{'from': today})]
+
+
+def current_values(db, client_id):
+    st, pr, gl = get_record(db, client_id, 'settings:1'), get_record(db, client_id, 'profile:1'), get_record(db, client_id, WEIGHT_GOAL_UID)
+    cur = {k: (st or DEFAULT_SETTINGS).get(k) for k in TARGET_KEYS}
+    cur['goal'] = pr.get('goal') if pr else None
+    cur['goalKg'], cur['goalDate'] = (gl.get('targetValue'), gl.get('targetDate') or None) if gl else (None, None)
+    return cur
+
+
+def check_values(vals):
+    """Returns (clean, error). Only known keys, each inside its range."""
+    out = {}
+    for k, v in vals.items():
+        if k in TARGET_KEYS:
+            lo, hi = LIMITS[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v != int(v) or not lo <= v <= hi:
+                return None, '%s must be a whole number from %d to %d.' % (LABEL[k], lo, hi)
+            out[k] = int(v)
+        elif k == 'goal':
+            if v not in GOALS:
+                return None, 'That is not a goal the app knows.'
+            out[k] = v
+        elif k == 'goalKg':
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 20 <= v <= 300:
+                return None, 'The weight goal must be 20 to 300 kg.'
+            out[k] = round(float(v), 1)
+        elif k == 'goalDate':
+            try:
+                datetime.date.fromisoformat(v) if v else None
+            except (TypeError, ValueError):
+                return None, 'The weight goal date must look like 2026-08-31.'
+            out[k] = v or None
+        else:
+            return None, 'You cannot set that.'
+    return out, None
+
+
+def apply_values(db, client_id, by, vals, today, kind='coach', note='', revert_of=None):
+    """Set goal, targets and weight goal on a client's account and log it. Returns (change id, error). Runs in its own transaction."""
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        old = current_values(db, client_id)
+        new = {k: v for k, v in vals.items() if old.get(k) != v}
+        if not new:
+            db.rollback()
+            return None, 'That is already how it is set.'
+        st = get_record(db, client_id, 'settings:1')
+        if any(k in TARGET_KEYS for k in new):
+            base = st or dict(DEFAULT_SETTINGS)
+            nxt = dict(base, **{k: new[k] for k in TARGET_KEYS if k in new})
+            h = history_after(base, nxt, today)
+            if h:
+                nxt['history'] = h
+            put_record(db, client_id, 'settings:1', 'settings', nxt)
+        if 'goal' in new:
+            pr = get_record(db, client_id, 'profile:1')
+            if not pr:
+                db.rollback()
+                return None, 'Ask them to fill in their profile first (sex, height, birth date). Then you can set the goal.'
+            put_record(db, client_id, 'profile:1', 'profile', dict(pr, goal=new['goal'], goalChosen=True))
+        if 'goalKg' in new or 'goalDate' in new:
+            gl = get_record(db, client_id, WEIGHT_GOAL_UID)
+            if new.get('goalKg', old['goalKg'] if gl else None) is None:
+                put_record(db, client_id, WEIGHT_GOAL_UID, 'goals', None)  # putting back "no weight goal"
+            else:
+                w = db.execute("SELECT data FROM records WHERE user_id = ? AND tbl = 'bodyWeight' AND deleted = 0 ORDER BY json_extract(data, '$.date') DESC LIMIT 1", (client_id,)).fetchone()
+                start = json.loads(w['data']).get('kg') if w else None
+                g = dict(gl or {'kind': 'body_weight', 'startValue': start, 'createdAt': today})
+                g.update(targetValue=new.get('goalKg', old['goalKg']), targetDate=new.get('goalDate', old['goalDate']), achievedAt=None)
+                if g['targetValue'] is None:
+                    db.rollback()
+                    return None, 'Give a weight goal in kg as well.'
+                put_record(db, client_id, WEIGHT_GOAL_UID, 'goals', g)
+        cid = log_change(db, client_id, by, kind, old, new, note, revert_of)
+        db.commit()
+        return cid, None
+    except Exception:
+        db.rollback()
+        raise
 
 
 # ───────── default admin ─────────

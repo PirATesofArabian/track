@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type CustomFood, type FoodEntry } from '../lib/db'
-import { useSettings } from '../lib/hooks'
+import { useCoached, useSettings } from '../lib/hooks'
+import { targetsOn } from '../lib/targets'
 import { customToItem, defaultAmountFor, formatAmount, gramsPerUnit, loadFoods, nutrients, searchFoods, unitLabel, type FoodItem, type Rich, type Size, type Unit } from '../data/foodDb'
 import { Bar, Btn, Card, Chips, Empty, Sheet, inputCls } from '../lib/ui'
 import { mealSuggestions, quickFoods } from '../lib/foodinsights'
@@ -20,7 +21,8 @@ export default function FoodPage() {
   const allLogs = useLiveQuery(() => db.foodLog.toArray(), []) ?? []
   const entries = useLiveQuery(() => db.foodLog.where('date').equals(date).toArray(), [date]) ?? []
   const water = useLiveQuery(() => db.water.get(date), [date])?.ml ?? 0
-  const s = useSettings()
+  const coached = useCoached()
+  const s = targetsOn(useSettings(), date) // the targets that day had, not today's
 
   const t = entries.reduce((a, e) => ({ kcal: a.kcal + e.kcal, p: a.p + e.p, c: a.c + e.c, f: a.f + e.f }), { kcal: 0, p: 0, c: 0, f: 0 })
   const addWater = (ml: number) => db.water.put({ date, ml: Math.max(0, water + ml) })
@@ -45,7 +47,7 @@ export default function FoodPage() {
             <p className="text-3xl font-bold tabular-nums">{round0(t.kcal)}<span className="text-base text-zinc-500 font-normal"> / {s.kcal} kcal</span></p>
             <p className="text-xs text-zinc-500">{s.kcal - t.kcal >= 0 ? `${round0(s.kcal - t.kcal)} left` : `${round0(t.kcal - s.kcal)} over`}</p>
           </div>
-          <button className="text-xs text-lime-400 h-8" onClick={() => setGoalsOpen(true)}>Edit goals</button>
+          {coached.length ? <span className="text-[11px] text-zinc-500 text-right">Goals set by<br />{coached.join(', ')}</span> : <button className="text-xs text-lime-400 h-8" onClick={() => setGoalsOpen(true)}>Edit goals</button>}
         </div>
         <Bar value={t.kcal} max={s.kcal} color={t.kcal > s.kcal ? 'bg-red-400' : 'bg-lime-400'} />
         <div className="grid grid-cols-3 gap-3 text-xs">
@@ -280,6 +282,7 @@ function Goals({ open, onClose }: { open: boolean; onClose: () => void }) {
   )
   return (
     <Sheet open={open} onClose={onClose} title="Daily goals">
+      <p className="text-xs text-zinc-500 mb-2">A change counts from today. Earlier days keep the goals they had.</p>
       <div className="grid grid-cols-2 gap-2">{field('kcal', 'Calories')}{field('p', 'Protein g')}{field('c', 'Carbs g')}{field('f', 'Fat g')}{field('waterGoal', 'Water ml')}</div>
       <Btn className="w-full mt-4" onClick={async () => { await db.settings.put({ ...g, id: 1 }); onClose() }}>Save</Btn>
     </Sheet>

@@ -74,7 +74,7 @@ export default function PhotosCard() {
       {day.length === 0 && <p className="text-xs text-zinc-500">No photos on {prettyDate(date)}.</p>}
       {day.length > 0 && day.length < 3 && <p className="text-xs text-zinc-500">{day.length} of 3 poses on {prettyDate(date)}.</p>}
       {err && <p className="text-xs text-red-400">{err}</p>}
-      <p className="text-xs text-zinc-500">JPEG and PNG photos, and iPhone photos (HEIC where the browser can open them). A Live Photo is saved as its still picture, without the movement. Photos are kept on this device, and sent to your server when you are signed in (Progress → Data → Account). They are also in the JSON backup.</p>
+      <p className="text-xs text-zinc-500">JPEG and PNG photos, and iPhone photos (HEIC where the browser can open them). A Live Photo is saved as its still picture, without the movement. Photos are kept on this device, and sent to your server when you are signed in (Account). They are also in the JSON backup.</p>
 
       <Sheet open={!!view} onClose={() => setView(null)} title={view ? `${POSES.find((o) => o.v === view.pose)!.label} · ${prettyDate(view.date)}` : ''}>
         {view && (

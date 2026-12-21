@@ -225,6 +225,152 @@ class T(unittest.TestCase):
         stored = self.sync(t, cursor=0)['changes'][0]
         self.assertLessEqual(stored['updatedAt'], int(time.time() * 1000) + server.FUTURE_SLACK_MS)
 
+    def test_sync_cursor_ahead_of_server_resets(self):
+        t = self.token('sync-reset')
+        now = int(time.time() * 1000)
+        self.sync(t, [self.rec('ahead-1', now - 1000, n=1)])
+        d = self.sync(t, cursor=10**6)
+        self.assertTrue(d['reset'])
+        self.assertIn('ahead-1', [c['uid'] for c in d['changes']])
+        self.assertFalse(self.sync(t, cursor=0)['reset'])
+
+    def test_coach_sharing(self):
+        client, coach, other = self.token('cl1'), self.token('co1'), self.token('ot1')
+        now = int(time.time() * 1000)
+        self.sync(client, [self.rec('w1', now, tbl='bodyWeight', date='2026-01-01', kg=47), self.rec('n1', now, tbl='memories', text='private'),
+                           self.rec('p1', now, tbl='pain', area='knee'), self.rec('f1', now - 1, tbl='foodLog', date='2026-01-01', kcal=500)])
+        gone = {'uid': 'f1', 'tbl': 'foodLog', 'data': None, 'updatedAt': now, 'deleted': True}
+        self.sync(client, [gone])
+        # nothing is readable before the client shares
+        self.assertEqual(self.call('GET', '/api/coach/data?client=cl1', token=coach)[0], 403)
+        self.assertEqual(self.call('GET', '/api/coach/data?client=cl1')[0], 401)
+        # only the client can grant; a coach cannot add themselves
+        self.assertEqual(self.call('POST', '/api/share', {'client': 'cl1'}, token=coach)[0], 400)
+        self.assertEqual(self.call('POST', '/api/share', {'coach': 'nobody-here'}, token=client)[0], 404)
+        self.assertEqual(self.call('POST', '/api/share', {'coach': 'cl1'}, token=client)[0], 400)
+        self.assertEqual(self.call('POST', '/api/share', {'coach': 'co1'}, token=client)[0], 200)
+        self.assertEqual(self.call('POST', '/api/share', {'coach': 'co1'}, token=client)[0], 200)  # twice is fine
+        self.assertEqual(self.call('GET', '/api/shares', token=client)[1], {'sharedWith': [{'name': 'co1', 'level': 'view'}], 'clients': []})
+        self.assertEqual(self.call('GET', '/api/shares', token=coach)[1], {'sharedWith': [], 'clients': [{'name': 'cl1', 'level': 'view'}]})
+        s, d, _ = self.call('GET', '/api/coach/data?client=cl1', token=coach)
+        self.assertEqual(s, 200)
+        self.assertEqual({r['uid'] for r in d['records']}, {'w1'})  # not the private tables, not the deleted row
+        # someone else still cannot read it, and the coach cannot read a third person
+        self.assertEqual(self.call('GET', '/api/coach/data?client=cl1', token=other)[0], 403)
+        self.assertEqual(self.call('GET', '/api/coach/data?client=ot1', token=coach)[0], 403)
+        # the client revokes
+        self.assertEqual(self.call('POST', '/api/unshare', {'coach': 'co1'}, token=client)[0], 200)
+        self.assertEqual(self.call('GET', '/api/coach/data?client=cl1', token=coach)[0], 403)
+        # a coach can drop a client too
+        self.call('POST', '/api/share', {'coach': 'co1'}, token=client)
+        self.assertEqual(self.call('POST', '/api/unshare', {'client': 'cl1'}, token=coach)[0], 200)
+        self.assertEqual(self.call('GET', '/api/shares', token=coach)[1]['clients'], [])
+
+    def _managed(self, cl, co, settings=None, profile=True):
+        """A client with settings (and a profile) who lets `co` manage."""
+        c, k = self.token(cl), self.token(co)
+        now = int(time.time() * 1000)
+        recs = [self.rec('settings:1', now, tbl='settings', id=1, kcal=2100, p=170, c=220, f=60, waterGoal=3000, stepGoal=8000, **(settings or {}))]
+        if profile:
+            recs.append(self.rec('profile:1', now, tbl='profile', id=1, sex='female', goal='general_fitness', experience='beginner'))
+        recs.append(self.rec('w1', now, tbl='bodyWeight', date='2026-01-01', kg=47))
+        self.sync(c, recs)
+        self.assertEqual(self.call('POST', '/api/share', {'coach': co, 'level': 'manage'}, token=c)[0], 200)
+        return c, k
+
+    def _doc(self, tok, uid):
+        d = self.sync(tok)  # a fresh read of everything
+        return next(r['data'] for r in d['changes'] if r['uid'] == uid and not r['deleted'])
+
+    def test_coach_manage_and_log(self):
+        c, k = self._managed('cm1', 'cmc1')
+        # view-only coaches cannot set; a stranger cannot
+        v = self.token('cmv1')
+        self.call('POST', '/api/share', {'coach': 'cmv1'}, token=c)
+        self.assertEqual(self.call('POST', '/api/coach/set', {'client': 'cm1', 'values': {'kcal': 1900}}, token=v)[0], 403)
+        self.assertEqual(self.call('POST', '/api/coach/set', {'client': 'cm1', 'values': {'kcal': 1900}}, token=self.token('cms1'))[0], 403)
+        self.assertEqual(self.call('GET', '/api/coach/data?client=cm1', token=k)[1]['level'], 'manage')
+        today = time.strftime('%Y-%m-%d')
+        s, d, _ = self.call('POST', '/api/coach/set', {'client': 'cm1', 'today': today, 'note': 'after our call', 'values': {'kcal': 2150, 'p': 100, 'goal': 'hypertrophy', 'goalKg': 60, 'goalDate': '2026-08-31'}}, token=k)
+        self.assertEqual(s, 200, d)
+        st = self._doc(c, 'settings:1')
+        self.assertEqual((st['kcal'], st['p'], st['f']), (2150, 100, 60))  # untouched values stay
+        self.assertEqual(st['history'][-1]['from'], today)  # counts from today only
+        self.assertEqual(st['history'][0]['kcal'], 2100)  # earlier days keep theirs
+        pr = self._doc(c, 'profile:1')
+        self.assertEqual((pr['goal'], pr['goalChosen'], pr['sex']), ('hypertrophy', True, 'female'))
+        g = self._doc(c, 'goal:coach-weight')
+        self.assertEqual((g['kind'], g['targetValue'], g['targetDate'], g['startValue']), ('body_weight', 60.0, '2026-08-31', 47))
+        # the log shows who, what, and the old values; the client sees the same log
+        log = self.call('GET', '/api/changes', token=c)[1]['changes']
+        self.assertEqual(len(log), 1)
+        self.assertEqual((log[0]['by'], log[0]['kind'], log[0]['note']), ('cmc1', 'coach', 'after our call'))
+        self.assertIn('Calories 2100 → 2150', log[0]['summary'])
+        self.assertFalse(log[0]['canRevert'])  # the client cannot put it back
+        mine = self.call('GET', '/api/changes?client=cm1', token=k)[1]
+        self.assertTrue(mine['changes'][0]['canRevert'])
+        # bad values are refused with a reason; nothing changes
+        for bad in ({'kcal': 100}, {'kcal': 'lots'}, {'goal': 'bulk'}, {'goalKg': 5}, {'goalDate': 'soon'}, {'name': 'x'}, {}):
+            s, d, _ = self.call('POST', '/api/coach/set', {'client': 'cm1', 'values': bad}, token=k)
+            self.assertEqual(s, 400, bad)
+        self.assertEqual(self.call('POST', '/api/coach/set', {'client': 'cm1', 'values': {'kcal': 2150}}, token=k)[0], 400)  # no change
+        self.assertEqual(len(self.call('GET', '/api/changes', token=c)[1]['changes']), 1)
+        # a sync from the client's device with an older copy does not undo it (the coach's edit is newer)
+        self.sync(c, [self.rec('settings:1', int(time.time() * 1000) - 60000, tbl='settings', id=1, kcal=2100, p=170, c=220, f=60, waterGoal=3000, stepGoal=8000)])
+        self.assertEqual(self._doc(c, 'settings:1')['kcal'], 2150)
+
+    def test_coach_revert(self):
+        c, k = self._managed('cr1', 'crc1')
+        today = time.strftime('%Y-%m-%d')
+        self.call('POST', '/api/coach/set', {'client': 'cr1', 'today': today, 'values': {'kcal': 2000}}, token=k)
+        self.call('POST', '/api/coach/set', {'client': 'cr1', 'today': today, 'values': {'stepGoal': 10000}}, token=k)
+        log = self.call('GET', '/api/changes?client=cr1', token=k)[1]['changes']
+        first, second = log[1], log[0]
+        self.assertTrue(first['canRevert'] and second['canRevert'])
+        # put the calorie change back
+        s, d, _ = self.call('POST', '/api/coach/revert', {'client': 'cr1', 'today': today, 'id': first['id']}, token=k)
+        self.assertEqual(s, 200, d)
+        st = self._doc(c, 'settings:1')
+        self.assertEqual((st['kcal'], st['stepGoal']), (2100, 10000))  # only that change was put back
+        log = self.call('GET', '/api/changes?client=cr1', token=k)[1]['changes']
+        self.assertEqual(log[0]['kind'], 'revert'); self.assertEqual(log[0]['revertOf'], first['id'])
+        old = next(x for x in log if x['id'] == first['id'])
+        self.assertEqual(old['revertedBy'], 'crc1'); self.assertFalse(old['canRevert'])
+        # it cannot be put back twice; a change whose values have moved on cannot be put back either
+        self.assertEqual(self.call('POST', '/api/coach/revert', {'client': 'cr1', 'id': first['id']}, token=k)[0], 404)
+        self.call('POST', '/api/coach/set', {'client': 'cr1', 'today': today, 'values': {'stepGoal': 12000}}, token=k)
+        self.assertEqual(self.call('POST', '/api/coach/revert', {'client': 'cr1', 'id': second['id']}, token=k)[0], 409)
+        # a stranger cannot put anything back
+        self.assertEqual(self.call('POST', '/api/coach/revert', {'client': 'cr1', 'id': second['id']}, token=self.token('crs1'))[0], 403)
+
+    def test_own_changes_are_logged_and_coached_flag(self):
+        c, k = self._managed('co2', 'coc2')
+        d = self.sync(c)
+        self.assertEqual(d['coachedBy'], ['coc2'])
+        now = int(time.time() * 1000)
+        self.sync(c, [self.rec('settings:1', now + 5, tbl='settings', id=1, kcal=1800, p=170, c=220, f=60, waterGoal=3000, stepGoal=8000)])
+        self.sync(c, [self.rec('profile:1', now + 6, tbl='profile', id=1, sex='female', goal='fat_loss', experience='beginner')])
+        log = self.call('GET', '/api/changes', token=c)[1]['changes']
+        self.assertEqual([(x['by'], x['kind']) for x in log], [('co2', 'self'), ('co2', 'self')])
+        self.assertIn('Calories 2100 → 1800', log[1]['summary']); self.assertIn('Goal general_fitness → fat_loss', log[0]['summary'])
+        # an unrelated edit (a food row, a weigh-in) is not in the log
+        self.sync(c, [self.rec('f9', now + 7, tbl='foodLog', date='2026-01-01', kcal=300), self.rec('w2', now + 8, tbl='bodyWeight', date='2026-01-02', kg=47.2)])
+        self.assertEqual(len(self.call('GET', '/api/changes', token=c)[1]['changes']), 2)
+        # stopping the share removes the lock
+        self.call('POST', '/api/unshare', {'coach': 'coc2'}, token=c)
+        self.assertEqual(self.sync(c)['coachedBy'], [])
+        # a client with no profile: the coach is told to ask for one, and nothing is half-applied
+        c3, k3 = self._managed('co3', 'coc3', profile=False)
+        s, d, _ = self.call('POST', '/api/coach/set', {'client': 'co3', 'values': {'kcal': 2000, 'goal': 'fat_loss'}}, token=k3)
+        self.assertEqual(s, 400); self.assertIn('profile', d['error'])
+        self.assertEqual(self._doc(c3, 'settings:1')['kcal'], 2100)
+
+    def test_view_to_manage_and_back(self):
+        c, k = self._managed('cv1', 'cvc1')
+        self.call('POST', '/api/share', {'coach': 'cvc1'}, token=c)  # sharing again with the default level drops it to view
+        self.assertEqual(self.call('GET', '/api/shares', token=c)[1]['sharedWith'], [{'name': 'cvc1', 'level': 'view'}])
+        self.assertEqual(self.call('POST', '/api/coach/set', {'client': 'cv1', 'values': {'kcal': 1900}}, token=k)[0], 403)
+
     def test_sync_users_are_isolated(self):
         a, b = self.token('sync6'), self.token('sync7')
         now = int(time.time() * 1000)

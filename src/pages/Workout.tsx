@@ -11,7 +11,7 @@ import { PR_LABEL, e1rm, finished, prsForWorkout, setVolume, workoutVolume, type
 import { blankSet, fieldsFor, setText } from '../lib/format'
 import { fmtDuration, fmtInt, fmtKg, prettyDate, round0, shiftDate, todayStr, WEEKDAYS } from '../lib/util'
 import { nextPlanDay, restDatesOf, setRestDay, workoutKcal, workoutMinutes } from '../lib/derived'
-import { PLAN_NOTES } from '../lib/plan'
+import { FULL_BODY_3, PLAN_NOTES } from '../lib/plan'
 import { warmupLadder } from '../lib/plates'
 import { toggleSuperset, supersetLabels } from '../lib/superset'
 import { PlateSheet } from '../lib/gymtools'
@@ -646,6 +646,7 @@ function Plan({ idx }: { idx: ExIndex }) {
         </Card>
       ))}
       {!routines.length && <Empty>No plan. You can import one by restoring a backup.</Empty>}
+      {!routines.some((r) => r.name === FULL_BODY_3.name) && <Btn variant="ghost" className="w-full" onClick={() => db.routines.add(structuredClone(FULL_BODY_3))}>+ Add a beginner 3-day full-body plan</Btn>}
       <Card className="space-y-1.5">
         <h3 className="font-semibold text-sm">Notes from your PDF</h3>
         {PLAN_NOTES.map((n, i) => <p key={i} className="text-xs text-zinc-400">• {n}</p>)}

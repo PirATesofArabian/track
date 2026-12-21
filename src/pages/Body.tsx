@@ -1,14 +1,15 @@
 import { useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { DEFAULT_PROFILE, db, type DailyActivity, type Goal, type Measurement, type Profile } from '../lib/db'
-import { BAND_LABEL, GOAL_HELP, PROTEIN_PER_KG, GOAL_LABEL, GOAL_ORDER, MEASURE_HELP, MEASURE_KEYS, MEASURE_LABEL, PAL_LABEL, bodySnapshot, paceKgPerWeek, splitMacros, targetRate, type MeasureKey } from '../lib/body'
+import { DEFAULT_PROFILE, db, type Bca, type DailyActivity, type Goal, type Measurement, type Profile } from '../lib/db'
+import { BAND_LABEL, birthDateError, GOAL_HELP, PROTEIN_PER_KG, GOAL_LABEL, GOAL_ORDER, MEASURE_HELP, MEASURE_KEYS, MEASURE_LABEL, PAL_LABEL, bodySnapshot, paceKgPerWeek, splitMacros, targetRate, type MeasureKey } from '../lib/body'
 import { Btn, Card, Chart, Chips, Empty, Field, NumInput, Sheet, Stat, TextInput, inputCls } from '../lib/ui'
 import { deleteWithUndo } from '../lib/undo'
-import { useProfile, useSettings } from '../lib/hooks'
+import { useCoached, useProfile, useSettings } from '../lib/hooks'
 import { finished } from '../lib/perf'
 import WeightWhy from './WeightWhy'
 import PhotosCard from './Photos'
 import { SleepCard, SupplementsCard } from './Recovery'
+import { BCA_FIELDS, bcaErrors, bcaLine, bcaMeasurement, latestBca } from '../lib/bca'
 import { fmtInt, prettyDate, round0, round1, shiftDate, todayStr } from '../lib/util'
 
 const VERDICT: Record<string, string> = { on_track: 'On track', too_fast: 'Too fast', too_slow: 'Too slow', wrong_way: 'Going the wrong way' }
@@ -21,9 +22,10 @@ export default function BodyPage() {
   const workouts = useLiveQuery(() => db.workouts.toArray(), []) ?? []
   const [kg, setKg] = useState<number | null>(null)
   const [wdate, setWdate] = useState(todayStr())
-  const [sheet, setSheet] = useState<'profile' | 'measure' | 'targets' | null>(null)
+  const [sheet, setSheet] = useState<'profile' | 'measure' | 'targets' | 'bca' | null>(null)
   const [editM, setEditM] = useState<Measurement | null>(null)
   const [dial, setDial] = useState<number | null>(null)
+  const coached = useCoached()
 
   const today = todayStr()
   const done = finished(workouts)
@@ -97,7 +99,7 @@ export default function BodyPage() {
             <Chart points={meas.filter((m) => m.waistCm != null).map((m) => ({ x: m.date, y: m.waistCm as number, label: prettyDate(m.date) }))} color="#f472b6" unit="cm" />
           </>
         )}
-        {[...meas].reverse().slice(0, 6).map((m) => (
+        {[...meas].filter((m) => !m.bca).reverse().slice(0, 6).map((m) => (
           <button key={m.id} className="w-full flex justify-between text-sm text-left border-t border-zinc-800 pt-2" onClick={() => { setEditM(m); setSheet('measure') }}>
             <span className="text-zinc-400">{prettyDate(m.date)}</span>
             <span className="text-zinc-300 text-xs text-right">{MEASURE_KEYS.filter((k) => m[k] != null).map((k) => `${MEASURE_LABEL[k]} ${m[k]}`).join(' · ')}{m.bodyFatPct != null ? ` · BF ${m.bodyFatPct}%` : ''}</span>
@@ -105,13 +107,16 @@ export default function BodyPage() {
         ))}
       </Card>
 
+      <BcaCard meas={meas} onAdd={(m) => { setEditM(m); setSheet('bca') }} />
+
       <Card className="space-y-2">
-        <div className="flex justify-between items-center"><h3 className="font-semibold">Energy & targets</h3><button className="text-xs text-lime-400 h-8" onClick={() => setSheet('targets')}>Apply to my goals</button></div>
-        <div className="space-y-1.5">
+        <div className="flex justify-between items-center"><h3 className="font-semibold">Energy & targets</h3>{!coached.length && <button className="text-xs text-lime-400 h-8" onClick={() => setSheet('targets')}>Apply to my goals</button>}</div>
+        {coached.length > 0 && <p className="text-xs text-zinc-400">Your goal and targets are set by {coached.join(', ')}. You can see what was changed and when in Account → Log.</p>}
+        {!coached.length && <div className="space-y-1.5">
           <p className="text-xs text-zinc-400">What are you training for?</p>
           <Chips value={profile.goalChosen ? profile.goal : (null as unknown as Goal)} onChange={async (v: Goal) => { await db.profile.put({ ...DEFAULT_PROFILE, ...profile, id: 1, goal: v, goalChosen: true }); setSheet('targets') }} options={GOAL_ORDER.map((g) => ({ v: g, label: GOAL_LABEL[g] }))} className="!flex-wrap !overflow-visible" />
           <p className="text-xs text-zinc-500">{profile.goalChosen ? GOAL_HELP[profile.goal] : 'Pick one and your calories and macros are worked out from your current weight. Protein follows your goal’s g-per-kg range, fat is the larger of 0.8 g per kg and 25% of calories, and carbs are what is left.'}</p>
-        </div>
+        </div>}
         {s.energy ? (
           <div className="space-y-2 text-sm">
             <div className="grid grid-cols-2 gap-2">
@@ -126,7 +131,7 @@ export default function BodyPage() {
             </p>
           </div>
         ) : <p className="text-xs text-zinc-500">Needs weight, height, birth date and sex (or body fat) in your profile.</p>}
-        {s.energy && s.kg && (() => {
+        {s.energy && s.kg && !coached.length && (() => {
           const e = s.energy, kg = s.kg
           const lo = Math.round((e.tdee * 0.7) / 50) * 50, hi = Math.round((e.tdee * 1.25) / 50) * 50
           const kcal = Math.min(hi, Math.max(lo, dial ?? settings.kcal))
@@ -161,6 +166,7 @@ export default function BodyPage() {
       <PhotosCard />
 
       <ProfileSheet open={sheet === 'profile'} onClose={() => setSheet(null)} profile={profile} />
+      <BcaSheet open={sheet === 'bca'} onClose={() => setSheet(null)} entry={editM} />
       <MeasureSheet open={sheet === 'measure'} onClose={() => setSheet(null)} entry={editM} sex={profile.sex} />
       <Sheet open={sheet === 'targets'} onClose={() => setSheet(null)} title="Apply targets">
         {s.energy && (
@@ -179,26 +185,30 @@ export default function BodyPage() {
 function ProfileSheet({ open, onClose, profile }: { open: boolean; onClose: () => void; profile: Profile }) {
   const [p, setP] = useState<Profile>(profile)
   const [synced, setSynced] = useState(false)
+  const [bdBad, setBdBad] = useState(false) // the box holds something that is not a date (half typed, or 30 Feb): its value reads empty
   if (open && !synced) { setP({ ...DEFAULT_PROFILE, ...profile }); setSynced(true) }
-  if (!open && synced) setSynced(false)
+  if (!open && synced) { setSynced(false); if (bdBad) setBdBad(false) }
   const settings = useSettings()
+  const coached = useCoached()
+  const bdErr = bdBad ? 'Enter a real date: day, month and year.' : birthDateError(p.birthDate, todayStr())
   return (
     <Sheet open={open} onClose={onClose} title="Profile">
       <div className="space-y-3">
         <Field label="Sex (for BMR and body-fat formulas)"><Chips value={p.sex} onChange={(v) => setP({ ...p, sex: v })} options={[{ v: 'male', label: 'Male' }, { v: 'female', label: 'Female' }, { v: 'unspecified', label: 'Prefer not to say' }]} /></Field>
         <div className="grid grid-cols-2 gap-2">
           <Field label="Height (cm)"><NumInput value={p.heightCm} onChange={(v) => setP({ ...p, heightCm: v ?? undefined })} placeholder="185" /></Field>
-          <Field label="Birth date"><input type="date" className={inputCls} value={p.birthDate ?? ''} max={todayStr()} onChange={(e) => setP({ ...p, birthDate: e.target.value || undefined })} /></Field>
+          <Field label="Birth date"><input type="date" className={inputCls} value={p.birthDate ?? ''} min="1900-01-01" max={todayStr()} onChange={(e) => { setBdBad(e.target.validity.badInput); setP({ ...p, birthDate: e.target.value || undefined }) }} /></Field>
         </div>
-        <Field label="Goal"><Chips value={p.goal} onChange={(v: Goal) => setP({ ...p, goal: v, goalChosen: true })} options={GOAL_ORDER.map((g) => ({ v: g, label: GOAL_LABEL[g] }))} /></Field>
+        {bdErr && <p className="text-xs text-red-400">{bdErr}</p>}
+        {coached.length ? <p className="text-xs text-zinc-400">Your goal ({GOAL_LABEL[p.goal]}) and step goal are set by {coached.join(', ')}.</p> : <Field label="Goal"><Chips value={p.goal} onChange={(v: Goal) => setP({ ...p, goal: v, goalChosen: true })} options={GOAL_ORDER.map((g) => ({ v: g, label: GOAL_LABEL[g] }))} /></Field>}
         <Field label="Daily activity outside the gym"><Chips value={p.dailyActivity} onChange={(v: DailyActivity) => setP({ ...p, dailyActivity: v })} options={(Object.keys(PAL_LABEL) as DailyActivity[]).map((g) => ({ v: g, label: PAL_LABEL[g] }))} /></Field>
         <Field label="Lifting experience"><Chips value={p.experience} onChange={(v) => setP({ ...p, experience: v })} options={[{ v: 'beginner', label: 'Beginner' }, { v: 'intermediate', label: 'Intermediate' }, { v: 'advanced', label: 'Advanced' }]} /></Field>
         <div className="grid grid-cols-2 gap-2">
           <Field label="Training days / week (used until you've logged 4 weeks)"><NumInput value={p.trainingDays} onChange={(v) => setP({ ...p, trainingDays: v ?? undefined })} /></Field>
           <Field label="Session minutes"><NumInput value={p.sessionMinutes} onChange={(v) => setP({ ...p, sessionMinutes: v ?? undefined })} /></Field>
         </div>
-        <Field label="Daily step goal"><NumInput value={settings.stepGoal} onChange={(v) => v && db.settings.put({ ...settings, stepGoal: v })} /></Field>
-        <Btn className="w-full" onClick={async () => { await db.profile.put({ ...p, id: 1 }); onClose() }}>Save</Btn>
+        {!coached.length && <Field label="Daily step goal"><NumInput value={settings.stepGoal} onChange={(v) => v && db.settings.put({ ...settings, stepGoal: v })} /></Field>}
+        <Btn className="w-full" disabled={!!bdErr} onClick={async () => { const cur = coached.length ? await db.profile.get(1) : undefined; await db.profile.put({ ...p, id: 1, ...(cur ? { goal: cur.goal, goalChosen: cur.goalChosen } : {}) }); onClose() }}>Save</Btn>
       </div>
     </Sheet>
   )
@@ -212,6 +222,7 @@ function MeasureSheet({ open, onClose, entry, sex }: { open: boolean; onClose: (
   if (!open && key !== undefined) setKey(undefined)
   const keys: MeasureKey[] = sex === 'female' ? ['waistCm', 'neckCm', 'hipCm', 'chestCm', 'armCm', 'thighCm', 'calfCm'] : ['waistCm', 'neckCm', 'chestCm', 'armCm', 'thighCm', 'calfCm', 'hipCm']
   const any = keys.some((k) => m[k] != null) || m.bodyFatPct != null
+  const bad = (m.bodyFatPct != null && (m.bodyFatPct < 3 || m.bodyFatPct > 60)) || keys.some((k) => m[k] != null && (m[k]! < 10 || m[k]! > 300)) || m.date > todayStr() || m.date < '2000-01-01'
   return (
     <Sheet open={open} onClose={onClose} title={entry?.id ? 'Edit measurements' : 'Add measurements'}>
       <div className="space-y-3">
@@ -222,9 +233,68 @@ function MeasureSheet({ open, onClose, entry, sex }: { open: boolean; onClose: (
         </div>
         <Field label="Body fat % (optional — from a scan/scale)"><NumInput value={m.bodyFatPct} step="0.1" onChange={(v) => setM({ ...m, bodyFatPct: v })} /></Field>
         <Field label="Note"><TextInput value={m.note ?? ''} onCommit={(v) => setM({ ...m, note: v })} /></Field>
+        {bad && <p className="text-xs text-red-400">Check the numbers: tape measures are 10 to 300 cm, body fat 3 to 60%, and the date cannot be in the future.</p>}
         <div className="flex gap-2">
-          <Btn className="flex-1" disabled={!any} onClick={async () => { if (m.id) await db.measurements.put(m); else await db.measurements.add(m); onClose() }}>Save</Btn>
+          <Btn className="flex-1" disabled={!any || bad} onClick={async () => { if (m.id) await db.measurements.put(m); else await db.measurements.add(m); onClose() }}>Save</Btn>
           {entry?.id && <Btn variant="danger" onClick={async () => { onClose(); await deleteWithUndo(db.measurements, entry.id!, 'Measurements deleted') }}>Delete</Btn>}
+        </div>
+      </div>
+    </Sheet>
+  )
+}
+
+function BcaCard({ meas, onAdd }: { meas: Measurement[]; onAdd: (m: Measurement | null) => void }) {
+  const reports = meas.filter((m) => m.bca).sort((a, b) => b.date.localeCompare(a.date) || (b.id ?? 0) - (a.id ?? 0))
+  const last = latestBca(meas)
+  return (
+    <Card className="space-y-2">
+      <div className="flex justify-between items-center"><h3 className="font-semibold">Body composition report</h3><Btn className="h-9" onClick={() => onAdd(null)}>+ Add</Btn></div>
+      {!last && <p className="text-xs text-zinc-500">From a smart scale or a clinic's BCA printout. Type the numbers you have; leave the rest empty. Your coach can see them if you share with one.</p>}
+      {reports.slice(0, 4).map((m) => (
+        <button key={m.id} className="w-full text-left border-t border-zinc-800 pt-2 space-y-0.5" onClick={() => onAdd(m)}>
+          <span className="flex justify-between text-sm"><span className="text-zinc-400">{prettyDate(m.date, { day: 'numeric', month: 'short', year: 'numeric' })}</span>{m.bca!.device && <span className="text-xs text-zinc-500">{m.bca!.device}</span>}</span>
+          <span className="block text-xs text-zinc-300">{bcaLine(m.bca!)}</span>
+        </button>
+      ))}
+    </Card>
+  )
+}
+
+function BcaSheet({ open, onClose, entry }: { open: boolean; onClose: () => void; entry: Measurement | null }) {
+  const [date, setDate] = useState(todayStr())
+  const [b, setB] = useState<Bca>({})
+  const [key, setKey] = useState<number | undefined>()
+  const [tried, setTried] = useState(false)
+  const id = entry?.id ?? -1
+  if (open && key !== id) { setDate(entry?.bca ? entry.date : todayStr()); setB(entry?.bca ?? {}); setKey(id); setTried(false) }
+  if (!open && key !== undefined) setKey(undefined)
+  const errs = bcaErrors(b, date, todayStr())
+  const edit = !!entry?.bca
+  return (
+    <Sheet open={open} onClose={onClose} title={edit ? 'Edit report' : 'Add a body composition report'}>
+      <div className="space-y-3">
+        <p className="text-xs text-zinc-500">Copy the numbers from the report as printed. Each box accepts only a believable value, so a slipped decimal point is caught. Fill in what you have.</p>
+        <Field label="Report date"><input type="date" className={inputCls} min="2000-01-01" max={todayStr()} value={date} onChange={(e) => setDate(e.target.value)} /></Field>
+        {tried && errs.date && <p className="text-xs text-red-400">{errs.date}</p>}
+        <div className="grid grid-cols-2 gap-2">
+          {BCA_FIELDS.map((f) => (
+            <Field key={f.key} label={`${f.label}${f.unit ? ` (${f.unit})` : ''}`} hint={f.hint}>
+              <NumInput value={b[f.key]} step={f.step} onChange={(v) => setB((o) => { const n = { ...o }; if (v === null) delete n[f.key]; else n[f.key] = v; return n })} />
+              {errs[f.key] && <span className="block text-[11px] text-red-400">{errs[f.key]}</span>}
+            </Field>
+          ))}
+        </div>
+        <Field label="Device or clinic (optional)"><TextInput value={b.device ?? ''} onCommit={(v) => setB((o) => ({ ...o, device: v }))} placeholder="e.g. InBody, Tanita, clinic name" /></Field>
+        {tried && errs._ && <p className="text-xs text-red-400">{errs._}</p>}
+        <div className="flex gap-2">
+          <Btn className="flex-1" onClick={async () => {
+            setTried(true)
+            if (Object.keys(errs).length) return
+            const row = bcaMeasurement(date, b, entry?.bca ? entry : undefined)
+            if (row.id) await db.measurements.put(row); else await db.measurements.add(row)
+            onClose()
+          }}>Save</Btn>
+          {edit && <Btn variant="danger" onClick={async () => { onClose(); await deleteWithUndo(db.measurements, entry!.id!, 'Report deleted') }}>Delete</Btn>}
         </div>
       </div>
     </Sheet>

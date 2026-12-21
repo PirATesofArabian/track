@@ -1,5 +1,6 @@
 // Optional account on your own Pi server (server/server.py). The app works fully without it; sync (sync.ts) uses this session.
 const KEY = 'tracker-account'
+const SYNC_KEY = 'tracker-sync' // sync.ts keeps its cursor here; a new sign-in must start from zero so it re-reads and re-sends everything
 
 export type Account = { server: string; token: string; username: string; expiresAt: number; isAdmin?: boolean }
 
@@ -9,8 +10,17 @@ export const getAccount = (): Account | null => {
     return a && a.expiresAt * 1000 > Date.now() ? a : null
   } catch { return null }
 }
+const GUEST_KEY = 'tracker-guest' // "try without an account": the welcome screen is skipped
+const ENDED_KEY = 'tracker-ended' // the session ended by itself: the welcome screen says so once
+export const announceAuth = () => { if (typeof window !== 'undefined') window.dispatchEvent(new Event('auth-change')) } // no window in the node check scripts
+export const isGuest = () => localStorage.getItem(GUEST_KEY) === '1'
+/** Remember the choice without announcing it: the welcome page announces once it has moved to the landing page. */
+export const rememberGuest = () => localStorage.setItem(GUEST_KEY, '1')
+/** Leave guest mode: the welcome page shows again. */
+export const leaveGuest = () => { localStorage.removeItem(GUEST_KEY); announceAuth() }
+export const sessionEnded = () => localStorage.getItem(ENDED_KEY) === '1'
 /** The session is no longer valid (expired, or the server forgot it). */
-export const forgetAccount = () => localStorage.removeItem(KEY)
+export const forgetAccount = () => { localStorage.removeItem(KEY); localStorage.setItem(ENDED_KEY, '1'); announceAuth() }
 
 /** '192.168.1.13:8787' becomes 'http://192.168.1.13:8787'; an empty address means the one this app was loaded from. */
 const clean = (s: string) => { const v = s.trim().replace(/\/+$/, ''); return v && !/^https?:\/\//i.test(v) ? `http://${v}` : v }
@@ -50,8 +60,11 @@ const post = (server: string, path: string, body: object) => call(server, path, 
 export async function authenticate(mode: 'login' | 'register', server: string, username: string, password: string): Promise<Account> {
   const d = await post(server, mode === 'login' ? '/api/login' : '/api/register', { username, password })
   const a: Account = { server: clean(server), token: d.token as string, username: d.username as string, expiresAt: d.expiresAt as number, isAdmin: !!d.isAdmin }
+  localStorage.removeItem(SYNC_KEY)
+  localStorage.removeItem(COACHED_KEY)
   localStorage.setItem(KEY, JSON.stringify(a))
-  return a
+  localStorage.removeItem(GUEST_KEY); localStorage.removeItem(ENDED_KEY)
+  return a // the caller moves to the right page, then calls announceAuth(): announcing first would show the app at the old address
 }
 
 export type AdminUser = { username: string; isAdmin: boolean; createdAt: number; lastLogin: number | null; sessions: number }
@@ -60,8 +73,40 @@ export async function adminUsers(a: Account): Promise<AdminUser[]> {
   return d.users as AdminUser[]
 }
 
+export type Level = 'view' | 'manage'
+export type Shares = { sharedWith: { name: string; level: Level }[]; clients: { name: string; level: Level }[] }
+const authed = (a: Account) => ({ Authorization: `Bearer ${a.token}` })
+export const getShares = async (a: Account) => (await call(a.server, '/api/shares', { headers: authed(a) })) as unknown as Shares
+/** The signed-in person lets `coach` read their data (never photos). */
+export const shareWith = (a: Account, coach: string, level: Level) => apiPost(a, '/api/share', { coach, level })
+export const stopSharing = (a: Account, coach: string) => apiPost(a, '/api/unshare', { coach })
+/** A coach drops a client from their list. */
+export const dropClient = (a: Account, client: string) => apiPost(a, '/api/unshare', { client })
+export type LogEntry = { id: number; at: number; by: string; kind: 'coach' | 'self' | 'revert'; summary: string; note: string; revertOf: number | null; revertedBy: string | null; revertedAt: number | null; canRevert: boolean }
+/** Your own log (client = undefined) or a client's, for a coach. */
+export const getLog = async (a: Account, client?: string) => (await call(a.server, `/api/changes${client ? `?client=${encodeURIComponent(client)}` : ''}`, { headers: authed(a) })).changes as LogEntry[]
+export type CoachValues = Partial<{ kcal: number; p: number; c: number; f: number; waterGoal: number; stepGoal: number; goal: string; goalKg: number; goalDate: string | null }>
+export const coachSet = (a: Account, client: string, values: CoachValues, note: string, today: string) => apiPost(a, '/api/coach/set', { client, values, note, today })
+export const coachRevert = (a: Account, client: string, id: number, today: string) => apiPost(a, '/api/coach/revert', { client, id, today })
+
+/** Who sets this account's goals and targets (from the last sync). Kept on the device so the lock holds offline; empty means you set your own. */
+const COACHED_KEY = 'tracker-coached'
+export const coachedBy = (): string[] => { try { const v = JSON.parse(localStorage.getItem(COACHED_KEY) ?? '[]'); return Array.isArray(v) ? v : [] } catch { return [] } }
+export function setCoachedBy(names: string[]) {
+  if (JSON.stringify(names) === JSON.stringify(coachedBy())) return
+  localStorage.setItem(COACHED_KEY, JSON.stringify(names))
+  window.dispatchEvent(new Event('coached-change'))
+}
+
+export type ClientRecords = { client: string; level: Level; records: { uid: string; tbl: string; data: Record<string, unknown>; updatedAt: number }[] }
+export const clientData = async (a: Account, client: string) => (await call(a.server, `/api/coach/data?client=${encodeURIComponent(client)}`, { headers: authed(a) })) as unknown as ClientRecords
+
 export async function signOut() {
   const a = getAccount()
   localStorage.removeItem(KEY)
+  localStorage.removeItem(SYNC_KEY)
+  localStorage.removeItem(COACHED_KEY)
+  localStorage.removeItem(GUEST_KEY); localStorage.removeItem(ENDED_KEY)
+  announceAuth()
   if (a) await call(a.server, '/api/logout', { method: 'POST', headers: { Authorization: `Bearer ${a.token}` } }).catch(() => undefined)
 }

@@ -5,6 +5,7 @@ import { ACTIVITIES, cardioKcal, cardioSteps, daySteps, stepsKcal, strideM, type
 import { Bar, Btn, Card, Chart, Chips, Empty, Field, NumInput, Sheet, Stat, inputCls } from '../lib/ui'
 import { deleteWithUndo } from '../lib/undo'
 import { useProfile, useSettings } from '../lib/hooks'
+import { targetsOn } from '../lib/targets'
 import { weightOn, workoutKcal } from '../lib/derived'
 import { fmtInt, prettyDate, round1, shiftDate, todayStr } from '../lib/util'
 
@@ -13,7 +14,8 @@ const nowHM = () => new Date().toTimeString().slice(0, 5)
 export default function ActivityPage() {
   const [date, setDate] = useState(todayStr())
   const [sheet, setSheet] = useState<'steps' | 'cardio' | null>(null)
-  const settings = useSettings()
+  const current = useSettings()
+  const settings = targetsOn(current, date) // the goal that day had
   const profile = useProfile()
   const logs = useLiveQuery(() => db.activity.where('date').equals(date).toArray(), [date]) ?? []
   const range = useLiveQuery(() => db.activity.where('date').between(shiftDate(todayStr(), -29), todayStr(), true, true).toArray(), []) ?? []
@@ -114,7 +116,7 @@ export default function ActivityPage() {
         {avg7 !== null && (
           <div className="grid grid-cols-2 gap-2">
             <Stat label="7-day average" value={fmtInt(avg7)} sub={avgPrev !== null ? `${avg7 - avgPrev >= 0 ? '+' : ''}${fmtInt(avg7 - avgPrev)} vs previous week` : undefined} />
-            <Stat label="Days over goal" value={`${days30.filter(([, s]) => s >= settings.stepGoal).length}/${days30.length}`} />
+            <Stat label="Days over goal" value={`${days30.filter(([d, s]) => s >= targetsOn(current, d).stepGoal).length}/${days30.length}`} />
           </div>
         )}
         <Chart points={days30.map(([d, s]) => ({ x: d, y: s, label: prettyDate(d) }))} color="#34d399" unit="steps" format={(n) => fmtInt(n)} />

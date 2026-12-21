@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { adminAddUser, adminUsers, getShares, leaveGuest, signOut, type Account, type AdminUser, type Shares } from '../lib/account'
+import { adminAddUser, adminUsers, getShares, isAdminView, leaveGuest, setView, signOut, type Account, type AdminUser, type Shares } from '../lib/account'
 import { db } from '../lib/db'
 import { useAuth, useCoached } from '../lib/hooks'
 import { lastSynced, syncNow, useSyncStatus } from '../lib/sync'
@@ -41,7 +41,7 @@ function SignedIn({ acct }: { acct: Account }) {
   const [sp, setSp] = useSearchParams()
   const [shares, setShares] = useState<Shares | null>(null)
   const [err, setErr] = useState('')
-  const adminView = !!acct.isAdmin && acct.view === 'admin' // signed in on the Admin tab: running the server, not coaching or being coached
+  const adminView = isAdminView(acct) // the admin tools; the other side is the admin's own data and coaching
   const reload = useCallback(async () => {
     try { setShares(await getShares(acct)); setErr('') } catch (e) { setErr((e as Error).message) }
   }, [acct])
@@ -59,10 +59,11 @@ function SignedIn({ acct }: { acct: Account }) {
         <div className="h-12 w-12 shrink-0 rounded-full bg-lime-400 text-black text-xl font-semibold flex items-center justify-center" aria-hidden>{acct.username.slice(0, 1).toUpperCase()}</div>
         <div className="min-w-0 flex-1">
           <p className="font-semibold truncate">{acct.username} <span className={`ml-1 align-middle rounded-full px-2 py-0.5 text-[10px] font-medium ${acct.isAdmin ? 'bg-lime-400/15 text-lime-400' : isCoach ? 'bg-sky-400/15 text-sky-300' : 'bg-zinc-800 text-zinc-400'}`}>{acct.isAdmin ? 'Admin' : isCoach ? 'Coach' : 'Client'}</span></p>
-          <p className="text-xs text-zinc-500 truncate">{acct.server || 'this address'}{adminView ? ' · admin view' : ''}</p>
+          <p className="text-xs text-zinc-500 truncate">{acct.server || 'this address'}</p>
         </div>
         <Btn variant="ghost" className="h-9 !px-3 text-xs" onClick={async () => { if (confirm('Sign out? Your data stays on this device.')) await signOut() }}>Sign out</Btn>
       </Card>
+      {acct.isAdmin && <Chips<'admin' | 'client'> value={adminView ? 'admin' : 'client'} onChange={(v) => { setView(v); setSp({}) }} options={[{ v: 'admin', label: 'Admin tools' }, { v: 'client', label: 'My own data' }]} />}
       <Chips<Tab> value={tab} onChange={(v) => setSp({ tab: v })} options={tabs} />
       {err && <p className="text-xs text-red-400">{err}</p>}
       {tab === 'home' && <Home shares={shares} adminView={adminView} />}
@@ -82,7 +83,7 @@ function Home({ shares, adminView }: { shares: Shares | null; adminView: boolean
   const filled = useLiveQuery(async () => !!(await db.profile.get(1))?.intake?.at, [])
   return (
     <div className="space-y-3">
-      {adminView && <Card className="space-y-1"><h3 className="font-semibold">Admin</h3><p className="text-xs text-zinc-500">You are signed in as an admin. Users lists everyone and adds new people. Coaching and About me are for client accounts: sign out and use the Client tab to use them with your own data.</p></Card>}
+      {adminView && <Card className="space-y-1"><h3 className="font-semibold">Admin</h3><p className="text-xs text-zinc-500">You are signed in as an admin. Users lists everyone and adds new people. About me, My coach, Clients and Log are for your own data: switch to My own data above to use them.</p></Card>}
       {!adminView && filled === false && (
         <Link to="/account?tab=about" className="block rounded-[1.375rem] border border-lime-400/40 bg-lime-400/10 p-4">
           <p className="font-semibold text-lime-400 text-sm">Fill in About me</p>

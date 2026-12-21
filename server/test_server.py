@@ -120,6 +120,54 @@ class T(unittest.TestCase):
         self.assertEqual(self.call('GET', '/api/admin/users', token=u['token'])[0], 403)
         self.assertEqual(self.call('GET', '/api/admin/users')[0], 401)
 
+    def via_funnel(self, method, path, body=None, token=None, ip='203.0.113.7'):
+        """A request as the Tailscale Funnel forwards it: from 127.0.0.1, with its marker header and the visitor's address."""
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        h = {'Content-Type': 'application/json', 'Tailscale-Funnel-Request': '?1', 'X-Forwarded-For': ip}
+        if token:
+            h['Authorization'] = 'Bearer ' + token
+        c.request(method, path, json.dumps(body) if body is not None else None, h)
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        return r.status, json.loads(raw)
+
+    def test_admin_is_refused_on_the_public_address(self):
+        pw = os.environ['ADMIN_PASSWORD']
+        # on the Pi's own address (no Funnel header) an admin signs in and works
+        s, d, _ = self.call('POST', '/api/login', {'username': 'yash', 'password': 'correct horse'})
+        self.assertEqual(s, 200)
+        priv = d['token']
+        con = server.connect()
+        con.execute("UPDATE users SET is_admin = 1 WHERE username = 'yash'"); con.commit(); con.close()
+        try:
+            # through Funnel: the right password is refused, a wrong one too, and the answer does not reveal which
+            s, d = self.via_funnel('POST', '/api/login', {'username': 'yash', 'password': 'correct horse'})
+            self.assertEqual(s, 403)
+            self.assertIn('public address', d['error'])
+            self.assertEqual(self.via_funnel('POST', '/api/login', {'username': 'yash', 'password': 'wrong'})[0], 403)
+            # a session made on the private side is no use through Funnel, and still works at home
+            self.assertEqual(self.via_funnel('GET', '/api/me', token=priv)[0], 401)
+            self.assertEqual(self.via_funnel('GET', '/api/admin/users', token=priv)[0], 401)
+            self.assertEqual(self.call('GET', '/api/me', token=priv)[1]['isAdmin'], True)
+            # a client is not affected
+            s, d = self.via_funnel('POST', '/api/login', {'username': 'anu', 'password': 'wrong-wrong'})
+            self.assertEqual(s, 401)
+            # the wrong-password limit is per visitor address, not shared by everybody behind the proxy
+            for _ in range(server.MAX_FAILS):
+                self.assertEqual(self.via_funnel('POST', '/api/login', {'username': 'nobody2', 'password': 'x'}, ip='198.51.100.1')[0], 401)
+            self.assertEqual(self.via_funnel('POST', '/api/login', {'username': 'nobody2', 'password': 'x'}, ip='198.51.100.1')[0], 429)
+            self.assertEqual(self.via_funnel('POST', '/api/login', {'username': 'nobody2', 'password': 'x'}, ip='198.51.100.2')[0], 401)
+            # and the switch can be turned off
+            server.ADMIN_PRIVATE_ONLY = False
+            try:
+                self.assertEqual(self.via_funnel('POST', '/api/login', {'username': 'yash', 'password': 'correct horse'})[0], 200)
+            finally:
+                server.ADMIN_PRIVATE_ONLY = True
+        finally:
+            con = server.connect()
+            con.execute("UPDATE users SET is_admin = 0 WHERE username = 'yash'"); con.commit(); con.close()
+
     def test_admin_adds_user_who_must_change_password(self):
         _, adm, _ = self.call('POST', '/api/login', {'username': 'admin', 'password': os.environ['ADMIN_PASSWORD']})
         a = adm['token']

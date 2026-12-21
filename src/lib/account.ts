@@ -64,7 +64,6 @@ export async function downloadPhoto(a: Account, name: string): Promise<Blob | nu
 const post = (server: string, path: string, body: object) => call(server, path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, device: navigator.platform || 'browser' }) })
 
 /** mode 'register' creates the account (the server says so if the name is taken). */
-/** `view`: which tab of the welcome page was used. An admin who signs in as a client gets the client and coach tabs; as an admin, only the admin ones. The server decides who is an admin; this only picks what is shown. */
 export async function authenticate(mode: 'login' | 'register', server: string, username: string, password: string, view: 'client' | 'admin' = 'client'): Promise<Account> {
   const d = await post(server, mode === 'login' ? '/api/login' : '/api/register', { username, password })
   const a: Account = { server: clean(server), token: d.token as string, username: d.username as string, expiresAt: d.expiresAt as number, isAdmin: !!d.isAdmin, mustChange: !!d.mustChange, view: d.isAdmin ? view : 'client' }
@@ -79,6 +78,28 @@ export type AdminUser = { username: string; isAdmin: boolean; mustChange: boolea
 export async function adminUsers(a: Account): Promise<AdminUser[]> {
   const d = await call(a.server, '/api/admin/users', { headers: { Authorization: `Bearer ${a.token}` } })
   return d.users as AdminUser[]
+}
+
+/** The stored admin and must-change flags are copied at sign-in, so they go stale when the server changes them (makeadmin, forcechange). Re-read them; a failed call (offline, signed out) changes nothing. */
+export async function refreshMe(): Promise<void> {
+  const a = getAccount()
+  if (!a) return
+  let d: Record<string, unknown>
+  try { d = await call(a.server, '/api/me', { headers: { Authorization: `Bearer ${a.token}` } }) } catch { return }
+  const isAdmin = !!d.isAdmin, mustChange = !!d.mustChange
+  const now = getAccount()
+  if (!now || now.token !== a.token || (!!now.isAdmin === isAdmin && !!now.mustChange === mustChange)) return
+  localStorage.setItem(KEY, JSON.stringify({ ...now, isAdmin, mustChange, view: isAdmin ? now.view : 'client' }))
+  announceAuth()
+}
+
+/** Which side an admin is looking at: the admin tools, or their own data and coaching. An admin who has not chosen (a session from before this existed) gets the admin tools. Everyone else only has their own side. This only picks what is shown; the server decides who is an admin. */
+export const isAdminView = (a: Account | null) => !!a?.isAdmin && (a.view ?? 'admin') === 'admin'
+export function setView(view: 'client' | 'admin') {
+  const a = getAccount()
+  if (!a || !a.isAdmin || a.view === view) return
+  localStorage.setItem(KEY, JSON.stringify({ ...a, view }))
+  announceAuth()
 }
 
 /** An admin creates an account with a temporary password; the person must choose their own when they first sign in. Works with sign-up closed. */

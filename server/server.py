@@ -18,7 +18,7 @@ It also serves the built app (../dist) so the app and the API share one origin.
 
 Environment: HOST (0.0.0.0), PORT (8787), DB (server/data/app.db), STATIC (dist), CORS_ORIGIN (unset = none),
 PHOTO_DIR (server/data/photos), PHOTO_QUOTA_MB (500 per account), BACKUP_DIR (server/data/backups),
-SIGNUP (1; set 0 to close sign-up; admins can still add users in the app), ADMIN_CONTACT (text shown when a name is taken), ADMIN_PASSWORD (first-run admin password).
+SIGNUP (1; set 0 to close sign-up; admins can still add users in the app), ADMIN_PRIVATE_ONLY (1; admin accounts cannot sign in or be used through the public Funnel; 0 turns this off), ADMIN_CONTACT (text shown when a name is taken), ADMIN_PASSWORD (first-run admin password).
 """
 import getpass
 import datetime
@@ -45,6 +45,7 @@ DB_PATH = Path(os.environ.get('DB', ROOT / 'data' / 'app.db'))
 STATIC = Path(os.environ.get('STATIC', ROOT.parent / 'dist')).resolve()
 CORS_ORIGIN = os.environ.get('CORS_ORIGIN', '')
 SIGNUP = os.environ.get('SIGNUP', '1') != '0'
+ADMIN_PRIVATE_ONLY = os.environ.get('ADMIN_PRIVATE_ONLY', '1') != '0'  # admin accounts cannot be used through the public Tailscale Funnel
 ADMIN_CONTACT = os.environ.get('ADMIN_CONTACT', 'the admin of this server')
 
 # Tables the app syncs (src/lib/sync.ts). A photo's record (date, pose) syncs like the rest; its image is a file, see /api/photo.
@@ -244,6 +245,18 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return data if isinstance(data, dict) else None
 
+    def _public(self):
+        """True when this request came in through the public Tailscale Funnel. Funnel adds this header to every request it forwards (a visitor cannot remove it); the Pi's own address and the tailnet do not have it."""
+        return self.client_address[0] in ('127.0.0.1', '::1') and 'Tailscale-Funnel-Request' in self.headers
+
+    def _peer(self):
+        """Who is asking, for the wrong-password limit: behind Funnel every request comes from 127.0.0.1, so use the visitor address Funnel sets (it replaces anything the visitor sent)."""
+        if self._public():
+            fwd = self.headers.get('X-Forwarded-For', '').split(',')[-1].strip()
+            if fwd:
+                return fwd
+        return self.client_address[0]
+
     def _user(self, db):
         auth = self.headers.get('Authorization', '')
         if not auth.startswith('Bearer '):
@@ -251,6 +264,8 @@ class Handler(BaseHTTPRequestHandler):
         row = db.execute(
             'SELECT u.id, u.username, u.is_admin, u.must_change, s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id '
             'WHERE s.token_hash = ? AND s.expires_at > ?', (token_hash(auth[7:].strip()), int(time.time()))).fetchone()
+        if row and row['is_admin'] and ADMIN_PRIVATE_ONLY and self._public():
+            return None  # an admin's session is no use from the public address
         return row
 
     def _pending(self, path):
@@ -401,12 +416,14 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return self._json(400, {'error': 'Bad request.'})
         name, password = clean_name(str(data.get('username', ''))), str(data.get('password', ''))
-        key = '%s|%s' % (self.client_address[0], name or '')
+        key = '%s|%s' % (self._peer(), name or '')
         if throttled(key):
             return self._json(429, {'error': 'Too many wrong passwords. Try again in 15 minutes.'}, {'Retry-After': str(FAIL_WINDOW)})
         db = connect()
         try:
             row = db.execute('SELECT * FROM users WHERE username = ?', (name,)).fetchone() if name else None
+            if row and row['is_admin'] and ADMIN_PRIVATE_ONLY and self._public():  # refused before the password is looked at: nobody can guess it from here
+                return self._json(403, {'error': 'Admin accounts cannot sign in from the public address. Use the Pi\'s own address or Tailscale.'})
             if not check_password(row, password):
                 record_fail(key)
                 return self._json(401, {'error': 'Wrong username or password.'})
@@ -422,7 +439,7 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return self._json(400, {'error': 'Bad request.'})
         name, password = clean_name(str(data.get('username', ''))), str(data.get('password', ''))
-        key = 'signup|%s' % self.client_address[0]
+        key = 'signup|%s' % self._peer()
         if throttled(key, MAX_SIGNUPS, SIGNUP_WINDOW):
             return self._json(429, {'error': 'Too many sign-up attempts. Try again later or contact %s.' % ADMIN_CONTACT}, {'Retry-After': str(SIGNUP_WINDOW)})
         record_fail(key)

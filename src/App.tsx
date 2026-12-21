@@ -9,7 +9,9 @@ import Ab60Page from './pages/Ab60'
 import AccountPage from './pages/Account'
 import Welcome from './pages/Welcome'
 import ChoosePassword from './pages/Password'
+import { useEffect } from 'react'
 import { useAuth } from './lib/hooks'
+import { refreshMe } from './lib/account'
 import { UndoHost } from './lib/undo'
 
 const tabs = [
@@ -24,6 +26,14 @@ const tabs = [
 
 export default function App() {
   const { acct, guest } = useAuth()
+  const token = acct?.token
+  useEffect(() => { // an admin made after sign-in, or a forced password change, shows up without signing in again
+    if (!token) return
+    void refreshMe()
+    const f = () => { if (document.visibilityState === 'visible') void refreshMe() }
+    document.addEventListener('visibilitychange', f)
+    return () => document.removeEventListener('visibilitychange', f)
+  }, [token])
   if (!acct && !guest) return <Welcome />
   if (acct?.mustChange) return <ChoosePassword />
   return (

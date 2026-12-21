@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { changePassword, getAccount, signOut } from '../lib/account'
+import { changePassword, getAccount, isAdminView, signOut } from '../lib/account'
 import { syncNow } from '../lib/sync'
 import { Btn, Card, inputCls } from '../lib/ui'
 
@@ -32,7 +32,7 @@ export function PasswordForm({ forced = false }: { forced?: boolean }) {
     try {
       await changePassword(a, cur, next)
       setCur(''); setNext(''); setAgain(''); setDone(true)
-      if (forced) { nav(a.view === 'admin' ? '/account?tab=users' : '/account?tab=about', { replace: true }); void syncNow() }
+      if (forced) { nav(isAdminView(a) ? '/account?tab=users' : '/account?tab=about', { replace: true }); void syncNow() }
     } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
   }
   const type = show ? 'text' : 'password'
@@ -58,7 +58,7 @@ export default function ChoosePassword() {
       <div className="text-center space-y-1">
         <div className="mx-auto h-16 w-16 rounded-3xl bg-lime-400 text-black text-3xl flex items-center justify-center">🔑</div>
         <h1 className="text-2xl font-semibold pt-2">Choose your password</h1>
-        <p className="text-sm text-zinc-500">Hi {a?.username}. {a?.view === 'admin' ? 'Your' : 'The admin gave you a temporary password. Your'} password must be one only you know. You do this once.</p>
+        <p className="text-sm text-zinc-500">Hi {a?.username}. {isAdminView(a) ? 'Your' : 'The admin gave you a temporary password. Your'} password must be one only you know. You do this once.</p>
       </div>
       <Card className="space-y-3 !p-5"><PasswordForm forced /></Card>
       <button className="text-xs text-zinc-500 h-9" onClick={() => void signOut()}>Sign out instead</button>

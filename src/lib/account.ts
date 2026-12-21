@@ -1,8 +1,10 @@
 // Optional account on your own Pi server (server/server.py). The app works fully without it; sync (sync.ts) uses this session.
 const KEY = 'tracker-account'
+const EVER_KEY = 'tracker-signed-in' // set the first time anyone signs in here, never cleared: lets the app tell "a device used without an account" from "a device whose owner record was lost"
+const OWNER_KEY = 'tracker-owner' // whose data this device's local database holds. Data is only ever sent to that account.
 const SYNC_KEY = 'tracker-sync' // sync.ts keeps its cursor here; a new sign-in must start from zero so it re-reads and re-sends everything
 
-export type Account = { server: string; token: string; username: string; expiresAt: number; isAdmin?: boolean; mustChange?: boolean; view?: 'client' | 'admin' }
+export type Account = { server: string; token: string; username: string; expiresAt: number; isAdmin?: boolean; mustChange?: boolean; view?: 'client' | 'admin'; id?: number; createdAt?: number }
 
 export const getAccount = (): Account | null => {
   try {
@@ -20,7 +22,31 @@ export const rememberGuest = () => localStorage.setItem(GUEST_KEY, '1')
 export const leaveGuest = () => { localStorage.removeItem(GUEST_KEY); announceAuth() }
 export const sessionEnded = () => localStorage.getItem(ENDED_KEY) === '1'
 /** The session is no longer valid (expired, or the server forgot it). */
-export const forgetAccount = () => { localStorage.removeItem(KEY); localStorage.setItem(ENDED_KEY, '1'); announceAuth() }
+export const forgetAccount = () => { keepOwner(); localStorage.removeItem(KEY); localStorage.setItem(ENDED_KEY, '1'); announceAuth() }
+
+/** The account whose data is on this device, and how many of their changes never reached the server. Null: nothing has been synced here yet (a fresh device, or only used without an account). */
+export type Owner = { user: string; unsent: number; id?: number; born?: number; last?: number }
+export const deviceOwner = (): Owner | null => {
+  try { const o = JSON.parse(localStorage.getItem(OWNER_KEY) ?? 'null') as Owner | null; if (o?.user) return { user: o.user, unsent: o.unsent || 0, id: o.id, born: o.born, last: o.last } } catch { /* fall through */ }
+  try { const s = JSON.parse(localStorage.getItem(SYNC_KEY) ?? 'null') as { user?: string; last?: number } | null; if (s?.user) return { user: s.user, unsent: 0, last: s.last || undefined } } catch { /* none */ } // a device from before this was recorded: the sync position names its account and when it last synced
+  return null
+}
+export const claimDevice = (user: string, unsent = 0, who?: { id?: number; createdAt?: number }, last?: number) =>
+  localStorage.setItem(OWNER_KEY, JSON.stringify({ user, unsent, id: who?.id, born: who?.createdAt, last }))
+const keepOwner = () => { const o = deviceOwner(); if (o) claimDevice(o.user, o.unsent, { id: o.id, createdAt: o.born }, o.last) } // the sync position is about to be cleared: write the owner down first
+export const noteUnsent = (n: number) => { const o = deviceOwner(); if (o) claimDevice(o.user, n, { id: o.id, createdAt: o.born }, o.last) }
+
+/**
+ * Is this signed-in account the one whose data the device holds? A name is not enough: an account can be deleted and made again under the same name.
+ * With an id and creation time recorded they must both match. For a device from before they were recorded, the name must match and the account must
+ * already have existed the last time the device synced; if even that time is unknown the answer is no, and the person is asked.
+ */
+export function ownsDevice(o: Owner, a: { username: string; id?: number; createdAt?: number }): boolean {
+  if (o.user !== a.username) return false
+  if (o.id !== undefined) return a.id === undefined ? true : o.id === a.id && o.born === a.createdAt
+  if (!o.last) return false
+  return a.createdAt === undefined ? true : a.createdAt * 1000 <= o.last
+}
 
 /** '192.168.1.13:8787' becomes 'http://192.168.1.13:8787'; an empty address means the one this app was loaded from. */
 const clean = (s: string) => { const v = s.trim().replace(/\/+$/, ''); return v && !/^https?:\/\//i.test(v) ? `http://${v}` : v }
@@ -64,17 +90,25 @@ export async function downloadPhoto(a: Account, name: string): Promise<Blob | nu
 const post = (server: string, path: string, body: object) => call(server, path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, device: navigator.platform || 'browser' }) })
 
 /** mode 'register' creates the account (the server says so if the name is taken). */
-export async function authenticate(mode: 'login' | 'register', server: string, username: string, password: string, view: 'client' | 'admin' = 'client'): Promise<Account> {
+export async function authenticate(mode: 'login' | 'register', server: string, username: string, password: string, view: 'client' | 'admin' = 'client', commit = true): Promise<Account> {
   const d = await post(server, mode === 'login' ? '/api/login' : '/api/register', { username, password })
-  const a: Account = { server: clean(server), token: d.token as string, username: d.username as string, expiresAt: d.expiresAt as number, isAdmin: !!d.isAdmin, mustChange: !!d.mustChange, view: d.isAdmin ? view : 'client' }
+  const a: Account = { server: clean(server), token: d.token as string, username: d.username as string, expiresAt: d.expiresAt as number, isAdmin: !!d.isAdmin, mustChange: !!d.mustChange, view: d.isAdmin ? view : 'client', id: d.id as number | undefined, createdAt: d.createdAt as number | undefined }
+  if (commit) startSession(a)
+  return a // the caller moves to the right page, then calls announceAuth(): announcing first would show the app at the old address
+}
+
+/** Keep the session. Split from authenticate so the sign-in screen can first settle what happens to data another account left on this device: until then nobody is signed in, and a reload shows the welcome page. */
+export const hasSignedInBefore = () => localStorage.getItem(EVER_KEY) === '1' || !!localStorage.getItem(KEY) || !!localStorage.getItem(SYNC_KEY) || !!localStorage.getItem(OWNER_KEY)
+export function startSession(a: Account) {
+  localStorage.setItem(EVER_KEY, '1')
+  keepOwner()
   localStorage.removeItem(SYNC_KEY)
   localStorage.removeItem(COACHED_KEY)
   localStorage.setItem(KEY, JSON.stringify(a))
   localStorage.removeItem(GUEST_KEY); localStorage.removeItem(ENDED_KEY)
-  return a // the caller moves to the right page, then calls announceAuth(): announcing first would show the app at the old address
 }
 
-export type AdminUser = { username: string; isAdmin: boolean; mustChange: boolean; createdAt: number; lastLogin: number | null; sessions: number }
+export type AdminUser = { username: string; isAdmin: boolean; isCoach: boolean; mustChange: boolean; createdAt: number; lastLogin: number | null; sessions: number }
 export async function adminUsers(a: Account): Promise<AdminUser[]> {
   const d = await call(a.server, '/api/admin/users', { headers: { Authorization: `Bearer ${a.token}` } })
   return d.users as AdminUser[]
@@ -86,10 +120,10 @@ export async function refreshMe(): Promise<void> {
   if (!a) return
   let d: Record<string, unknown>
   try { d = await call(a.server, '/api/me', { headers: { Authorization: `Bearer ${a.token}` } }) } catch { return }
-  const isAdmin = !!d.isAdmin, mustChange = !!d.mustChange
+  const isAdmin = !!d.isAdmin, mustChange = !!d.mustChange, id = d.id as number | undefined, createdAt = d.createdAt as number | undefined
   const now = getAccount()
-  if (!now || now.token !== a.token || (!!now.isAdmin === isAdmin && !!now.mustChange === mustChange)) return
-  localStorage.setItem(KEY, JSON.stringify({ ...now, isAdmin, mustChange, view: isAdmin ? now.view : 'client' }))
+  if (!now || now.token !== a.token || (!!now.isAdmin === isAdmin && !!now.mustChange === mustChange && now.id === id && now.createdAt === createdAt)) return
+  localStorage.setItem(KEY, JSON.stringify({ ...now, isAdmin, mustChange, id, createdAt, view: isAdmin ? now.view : 'client' }))
   announceAuth()
 }
 
@@ -122,6 +156,8 @@ export type Shares = { sharedWith: { name: string; level: Level }[]; clients: { 
 const authed = (a: Account) => ({ Authorization: `Bearer ${a.token}` })
 export const getShares = async (a: Account) => (await call(a.server, '/api/shares', { headers: authed(a) })) as unknown as Shares
 /** The signed-in person lets `coach` read their data (never photos). */
+/** The people a client can choose as a coach (set on the Pi with makecoach). */
+export const getCoaches = async (a: Account) => ((await call(a.server, '/api/coaches', { headers: authed(a) })).coaches as string[])
 export const shareWith = (a: Account, coach: string, level: Level) => apiPost(a, '/api/share', { coach, level })
 export const stopSharing = (a: Account, coach: string) => apiPost(a, '/api/unshare', { coach })
 /** A coach drops a client from their list. */
@@ -147,6 +183,7 @@ export const clientData = async (a: Account, client: string) => (await call(a.se
 
 export async function signOut() {
   const a = getAccount()
+  keepOwner()
   localStorage.removeItem(KEY)
   localStorage.removeItem(SYNC_KEY)
   localStorage.removeItem(COACHED_KEY)

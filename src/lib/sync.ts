@@ -3,7 +3,7 @@
 // (tombstones), then pull whatever the server holds that is newer. The server keeps the higher updatedAt; ties keep what it has.
 import { useSyncExternalStore } from 'react'
 import type { IndexableType } from 'dexie'
-import { ApiError, apiPost, downloadPhoto, forgetAccount, getAccount, uploadPhoto, type Account, setCoachedBy } from './account'
+import { ApiError, apiPost, claimDevice, deviceOwner, downloadPhoto, forgetAccount, getAccount, noteUnsent, ownsDevice, signOut, uploadPhoto, type Account, setCoachedBy } from './account'
 import { KEEP_ID, NATURAL_KEY, SYNC_TABLES, bigId, db, syncSignal, type Tombstone } from './db'
 
 type Change = { uid: string; tbl: string; data: Record<string, unknown> | null; updatedAt: number; deleted: boolean }
@@ -104,6 +104,18 @@ function batches(all: Change[]): Change[][] {
   return out.length ? out : [[]]
 }
 
+/** How many changes on this device have not reached the server yet. */
+export async function unsentCount(): Promise<number> {
+  const a = getAccount()
+  return a ? (await collect(load(a).since)).length : 0
+}
+/** Sign out after one last try at sending what is waiting; what could not be sent is remembered, so the next person to sign in here is told it will be lost. */
+export async function signOutSafely() {
+  await syncNow()
+  try { noteUnsent(await unsentCount()) } catch { /* the sign-out goes ahead */ }
+  await signOut()
+}
+
 let inFlight: Promise<void> | null = null
 export function syncNow(): Promise<void> {
   if (inFlight) return inFlight
@@ -114,6 +126,10 @@ export function syncNow(): Promise<void> {
 async function run() {
   const a = getAccount()
   if (!a || a.mustChange) return // a person who must still choose a password cannot sync yet
+  // Never send what is on this device to an account it does not belong to (the device was last used by someone else and they have not been cleared yet).
+  const owner = deviceOwner()
+  if (owner && !ownsDevice(owner, a)) { setStatus({ running: false, error: `This device holds data that is not ${a.username}'s, so nothing was sent. Sign out and sign in again.` }); return }
+  if (!owner || owner.unsent || owner.id === undefined) claimDevice(a.username, 0, a, a.id === undefined ? Date.now() : owner?.last) // a session from before ids existed has none: the time it first claimed the device stands in, so an account made later is not mistaken for it
   setStatus({ running: true, error: '', pushed: 0, pulled: 0 })
   const state = load(a)
   const started = Date.now()

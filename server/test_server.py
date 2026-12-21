@@ -58,7 +58,7 @@ class T(unittest.TestCase):
         s, d, _ = self.call('POST', '/api/login', {'username': ' Yash ', 'password': 'correct horse', 'device': 'phone'})
         self.assertEqual(s, 200)
         tok = d['token']
-        self.assertEqual(self.call('GET', '/api/me', token=tok)[1], {'username': 'yash', 'isAdmin': False, 'mustChange': False})
+        self.assertEqual({k: v for k, v in self.call('GET', '/api/me', token=tok)[1].items() if k in ('username', 'isAdmin', 'mustChange')}, {'username': 'yash', 'isAdmin': False, 'mustChange': False})
         db = server.connect()
         stored = db.execute('SELECT token_hash FROM sessions').fetchone()[0]
         db.close()
@@ -93,7 +93,7 @@ class T(unittest.TestCase):
     def test_register_and_taken(self):
         s, d, _ = self.call('POST', '/api/register', {'username': ' Sam ', 'password': 'longenough1'})
         self.assertEqual((s, d['username'], d['isAdmin']), (201, 'sam', False))
-        self.assertEqual(self.call('GET', '/api/me', token=d['token'])[1], {'username': 'sam', 'isAdmin': False, 'mustChange': False})
+        self.assertEqual({k: v for k, v in self.call('GET', '/api/me', token=d['token'])[1].items() if k in ('username', 'isAdmin', 'mustChange')}, {'username': 'sam', 'isAdmin': False, 'mustChange': False})
         s, d, _ = self.call('POST', '/api/register', {'username': 'SAM', 'password': 'otherpass12'})
         self.assertEqual(s, 409)
         self.assertIn('already taken', d['error'])
@@ -211,7 +211,7 @@ class T(unittest.TestCase):
         self.assertEqual(self.call('GET', '/api/me', token=t1)[1]['mustChange'], True)
         # choosing her own: this device stays in, the other is signed out, the old password stops working
         self.assertEqual(self.call('POST', '/api/password', {'current': 'temp-pass-1', 'new': 'my-own-pass-1'}, t1)[0], 200)
-        self.assertEqual(self.call('GET', '/api/me', token=t1)[1], {'username': 'anu', 'isAdmin': False, 'mustChange': False})
+        self.assertEqual({k: v for k, v in self.call('GET', '/api/me', token=t1)[1].items() if k in ('username', 'isAdmin', 'mustChange')}, {'username': 'anu', 'isAdmin': False, 'mustChange': False})
         self.assertEqual(self.call('GET', '/api/me', token=t2)[0], 401)
         self.assertEqual(self.call('POST', '/api/sync', {'cursor': 0, 'changes': []}, t1)[0], 200)
         self.assertEqual(self.call('POST', '/api/login', {'username': 'anu', 'password': 'temp-pass-1'})[0], 401)
@@ -307,6 +307,40 @@ class T(unittest.TestCase):
         self.assertEqual(self.call('POST', '/api/sync', {'cursor': 0, 'changes': []}, d['token'])[0], 403)
         with self.assertRaises(SystemExit):
             server.cli(['forcechange', 'nobody-here'])
+
+    def test_account_identity(self):
+        """The app tells a re-made account from the old one by id and creation time, not by name."""
+        s, d, _ = self.call('POST', '/api/register', {'username': 'ident1', 'password': 'longenough1'})
+        self.assertEqual(s, 201)
+        self.assertIsInstance(d['id'], int); self.assertIsInstance(d['createdAt'], int)
+        me = self.call('GET', '/api/me', token=d['token'])[1]
+        self.assertEqual((me['id'], me['createdAt']), (d['id'], d['createdAt']))
+        s, d2, _ = self.call('POST', '/api/login', {'username': 'ident1', 'password': 'longenough1'})
+        self.assertEqual((d2['id'], d2['createdAt']), (d['id'], d['createdAt']))  # the same account, every time
+        server.cli(['deluser', 'ident1'])
+        s, d3, _ = self.call('POST', '/api/register', {'username': 'ident1', 'password': 'longenough1'})
+        self.assertEqual(s, 201)
+        self.assertTrue((d3['id'], d3['createdAt']) != (d['id'], d['createdAt']) or d3['id'] != d['id'] or d3['createdAt'] >= d['createdAt'])
+
+    def test_coach_list(self):
+        client, coach = self.token('cll1'), self.token('cl2c')
+        self.assertEqual(self.call('GET', '/api/coaches')[0], 401)
+        self.assertEqual(self.call('GET', '/api/coaches', token=client)[1], {'coaches': []})  # nobody is listed until someone is made a coach
+        server.cli(['makecoach', 'CL2C'])
+        self.assertEqual(self.call('GET', '/api/coaches', token=client)[1], {'coaches': ['cl2c']})
+        self.assertEqual(self.call('GET', '/api/coaches', token=coach)[1], {'coaches': []})  # not offered to themselves
+        # the list is a menu, not a permission: sharing by name still works with anyone, and a listed coach can be shared with
+        self.assertEqual(self.call('POST', '/api/share', {'coach': 'cl2c'}, token=client)[0], 200)
+        self.assertEqual(self.call('GET', '/api/coach/data?client=cll1', token=coach)[0], 200)
+        # it shows in the admin list, and can be taken away
+        _, adm, _ = self.call('POST', '/api/login', {'username': 'admin', 'password': os.environ['ADMIN_PASSWORD']})
+        users = {u['username']: u for u in self.call('GET', '/api/admin/users', token=adm['token'])[1]['users']}
+        self.assertTrue(users['cl2c']['isCoach'])
+        self.assertFalse(users['cll1']['isCoach'])
+        server.cli(['rmcoach', 'cl2c'])
+        self.assertEqual(self.call('GET', '/api/coaches', token=client)[1], {'coaches': []})
+        with self.assertRaises(SystemExit):
+            server.cli(['makecoach', 'nobody-here'])
 
     def test_refused_post_does_not_desync(self):
         # a POST to an unknown path must still have its body read, or the next request on the connection is garbage

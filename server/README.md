@@ -31,7 +31,7 @@ systemctl is-active tracker
 Then open `http://PI_ADDRESS:8787`, create your account, and sign in on each device (Account tab).
 To update later, build and run the same `rsync` again. Restart (`sudo systemctl restart tracker`) only if `server.py` changed. `data/` (the database) is never copied or committed; back it up by copying `server/data/`.
 
-Commands: `users` (A marks admins; shows last login), `adduser NAME`, `passwd NAME` (signs that user out everywhere), `deluser NAME`, `makeadmin NAME`, `rmadmin NAME`. The last admin can't be deleted or demoted.
+Commands: `users` (A marks admins; shows last login), `adduser NAME`, `passwd NAME` (signs that user out everywhere), `deluser NAME`, `makeadmin NAME`, `rmadmin NAME`, `makecoach NAME`, `rmcoach NAME` (people listed as coaches are what clients see in the My coach dropdown; `users` shows C for them). The last admin can't be deleted or demoted.
 To run it at boot, edit and install `tracker.service` (instructions at the top of the file).
 Tests: `python3 server/test_server.py`.
 

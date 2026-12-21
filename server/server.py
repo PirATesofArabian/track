@@ -5,6 +5,7 @@
   python3 server/server.py passwd NAME       change a password (signs that user out everywhere)
   python3 server/server.py deluser NAME      delete a user and their sessions (never the last admin)
   python3 server/server.py makeadmin NAME    give a user admin rights
+  python3 server/server.py makecoach NAME    list a user in the clients' "pick a coach" dropdown (rmcoach removes)
   python3 server/server.py rmadmin NAME      take admin rights away (never from the last admin)
   python3 server/server.py forcechange NAME  make a user choose a new password at their next sign-in
   python3 server/server.py backup            copy the database and every photo to BACKUP_DIR (run nightly by tracker-backup.timer)
@@ -142,6 +143,8 @@ def connect():
     cols = {r['name'] for r in db.execute('PRAGMA table_info(users)')}
     if 'is_admin' not in cols:
         db.execute('ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0')
+    if 'is_coach' not in cols:  # 1 = listed in the clients' "pick a coach" dropdown. Set on the Pi (makecoach); it does not stop anyone else being shared with by name.
+        db.execute('ALTER TABLE users ADD COLUMN is_coach INTEGER NOT NULL DEFAULT 0')
     if 'last_login' not in cols:
         db.execute('ALTER TABLE users ADD COLUMN last_login INTEGER')
     if 'must_change' not in cols:  # 1 = an admin made this account with a temporary password: only /api/password works until they choose their own
@@ -262,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
         if not auth.startswith('Bearer '):
             return None
         row = db.execute(
-            'SELECT u.id, u.username, u.is_admin, u.must_change, s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id '
+            'SELECT u.id, u.username, u.is_admin, u.must_change, u.created_at, s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id '
             'WHERE s.token_hash = ? AND s.expires_at > ?', (token_hash(auth[7:].strip()), int(time.time()))).fetchone()
         if row and row['is_admin'] and ADMIN_PRIVATE_ONLY and self._public():
             return None  # an admin's session is no use from the public address
@@ -296,7 +299,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {'ok': True, 'signup': SIGNUP})  # the sign-in screen hides "Create account" when it is closed
         if self._pending(path):
             return
-        if path in ('/api/shares', '/api/coach/data', '/api/changes'):
+        if path in ('/api/shares', '/api/coaches', '/api/coach/data', '/api/changes'):
             return self._coach_get(path)
         if path in ('/api/me', '/api/admin/users'):
             db = connect()
@@ -305,16 +308,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not u:
                     return self._json(401, {'error': 'Not signed in.'})
                 if path == '/api/me':
-                    return self._json(200, {'username': u['username'], 'isAdmin': bool(u['is_admin']), 'mustChange': bool(u['must_change'])})
+                    return self._json(200, {'username': u['username'], 'isAdmin': bool(u['is_admin']), 'mustChange': bool(u['must_change']), 'id': u['id'], 'createdAt': u['created_at']})
                 if not u['is_admin']:
                     return self._json(403, {'error': 'Admins only.'})
                 now = int(time.time())
                 rows = db.execute(
-                    'SELECT u.username, u.is_admin, u.must_change, u.created_at, u.last_login, '
+                    'SELECT u.username, u.is_admin, u.is_coach, u.must_change, u.created_at, u.last_login, '
                     '(SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?) AS sessions '
                     'FROM users u ORDER BY u.id', (now,)).fetchall()
                 return self._json(200, {'users': [
-                    {'username': r['username'], 'isAdmin': bool(r['is_admin']), 'mustChange': bool(r['must_change']), 'createdAt': r['created_at'], 'lastLogin': r['last_login'], 'sessions': r['sessions']}
+                    {'username': r['username'], 'isAdmin': bool(r['is_admin']), 'isCoach': bool(r['is_coach']), 'mustChange': bool(r['must_change']), 'createdAt': r['created_at'], 'lastLogin': r['last_login'], 'sessions': r['sessions']}
                     for r in rows]})
             finally:
                 db.close()
@@ -409,7 +412,8 @@ class Handler(BaseHTTPRequestHandler):
                    (token_hash(token), row['id'], str(self._data.get('device', ''))[:64], now, now + SESSION_DAYS * 86400))
         db.execute('UPDATE users SET last_login = ? WHERE id = ?', (now, row['id']))
         db.commit()
-        return {'token': token, 'username': row['username'], 'isAdmin': bool(row['is_admin']), 'mustChange': bool(row['must_change']), 'expiresAt': now + SESSION_DAYS * 86400}
+        # id + createdAt say which account this is: a name can be deleted and made again (and SQLite may hand the same id to the next new user), so the app tells accounts apart by both
+        return {'token': token, 'username': row['username'], 'isAdmin': bool(row['is_admin']), 'mustChange': bool(row['must_change']), 'id': row['id'], 'createdAt': row['created_at'], 'expiresAt': now + SESSION_DAYS * 86400}
 
     def _login(self):
         data = self._data
@@ -552,6 +556,8 @@ class Handler(BaseHTTPRequestHandler):
             u = self._user(db)
             if not u:
                 return self._json(401, {'error': 'Not signed in.'})
+            if path == '/api/coaches':  # who a client can pick from; never anyone else's name
+                return self._json(200, {'coaches': [r[0] for r in db.execute('SELECT username FROM users WHERE is_coach = 1 AND id != ? ORDER BY username', (u['id'],))]})
             if path == '/api/shares':
                 mine = [{'name': r[0], 'level': r[1]} for r in db.execute('SELECT c.username, s.level FROM shares s JOIN users c ON c.id = s.coach_id WHERE s.client_id = ? ORDER BY c.username', (u['id'],))]
                 clients = [{'name': r[0], 'level': r[1]} for r in db.execute('SELECT c.username, s.level FROM shares s JOIN users c ON c.id = s.client_id WHERE s.coach_id = ? ORDER BY c.username', (u['id'],))]
@@ -987,9 +993,9 @@ def cli(argv):
     db = connect()
     try:
         if cmd == 'users':
-            for r in db.execute('SELECT username, is_admin, created_at, last_login FROM users ORDER BY id'):
+            for r in db.execute('SELECT username, is_admin, is_coach, created_at, last_login FROM users ORDER BY id'):
                 seen = time.strftime('%Y-%m-%d %H:%M', time.localtime(r['last_login'])) if r['last_login'] else 'never'
-                print('%-20s %s  created %s  last login %s' % (r['username'], 'A' if r['is_admin'] else ' ', time.strftime('%Y-%m-%d', time.localtime(r['created_at'])), seen))
+                print('%-20s %s%s  created %s  last login %s' % (r['username'], 'A' if r['is_admin'] else ' ', 'C' if r['is_coach'] else ' ', time.strftime('%Y-%m-%d', time.localtime(r['created_at'])), seen))
             return
         if len(argv) < 2:
             sys.exit(__doc__)
@@ -1003,6 +1009,11 @@ def cli(argv):
             db.execute('INSERT INTO users (username, pw_salt, pw_hash, created_at, must_change) VALUES (?,?,?,?,1)', (name, salt, h, int(time.time())))
             db.commit()
             print('Created %s. This is a temporary password: they must choose their own when they first sign in.' % name)
+        elif cmd in ('makecoach', 'rmcoach'):
+            if not db.execute('UPDATE users SET is_coach = ? WHERE username = ?', (1 if cmd == 'makecoach' else 0, name)).rowcount:
+                sys.exit('No such user.')
+            db.commit()
+            print('%s is %s in the clients\' coach list.' % (name, 'now' if cmd == 'makecoach' else 'no longer'))
         elif cmd == 'forcechange':
             if not db.execute('UPDATE users SET must_change = 1 WHERE username = ?', (name,)).rowcount:
                 sys.exit('No such user.')

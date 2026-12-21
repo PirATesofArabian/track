@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { adminAddUser, adminUsers, getShares, isAdminView, leaveGuest, setView, signOut, type Account, type AdminUser, type Shares } from '../lib/account'
+import { adminAddUser, adminUsers, getShares, isAdminView, leaveGuest, setView, type Account, type AdminUser, type Shares } from '../lib/account'
 import { db } from '../lib/db'
 import { useAuth, useCoached } from '../lib/hooks'
-import { lastSynced, syncNow, useSyncStatus } from '../lib/sync'
+import { lastSynced, signOutSafely, syncNow, useSyncStatus } from '../lib/sync'
 import { Btn, Card, Chips, inputCls } from '../lib/ui'
 import AboutMe from './AboutMe'
 import { PasswordForm } from './Password'
@@ -61,7 +61,7 @@ function SignedIn({ acct }: { acct: Account }) {
           <p className="font-semibold truncate">{acct.username} <span className={`ml-1 align-middle rounded-full px-2 py-0.5 text-[10px] font-medium ${acct.isAdmin ? 'bg-lime-400/15 text-lime-400' : isCoach ? 'bg-sky-400/15 text-sky-300' : 'bg-zinc-800 text-zinc-400'}`}>{acct.isAdmin ? 'Admin' : isCoach ? 'Coach' : 'Client'}</span></p>
           <p className="text-xs text-zinc-500 truncate">{acct.server || 'this address'}</p>
         </div>
-        <Btn variant="ghost" className="h-9 !px-3 text-xs" onClick={async () => { if (confirm('Sign out? Your data stays on this device.')) await signOut() }}>Sign out</Btn>
+        <Btn variant="ghost" className="h-9 !px-3 text-xs" onClick={async () => { if (confirm('Sign out? Your data stays on this device, for you only: nobody else who signs in here will receive it.')) await signOutSafely() }}>Sign out</Btn>
       </Card>
       {acct.isAdmin && <Chips<'admin' | 'client'> value={adminView ? 'admin' : 'client'} onChange={(v) => { setView(v); setSp({}) }} options={[{ v: 'admin', label: 'Admin tools' }, { v: 'client', label: 'My own data' }]} />}
       <Chips<Tab> value={tab} onChange={(v) => setSp({ tab: v })} options={tabs} />
@@ -149,13 +149,13 @@ function Users({ acct }: { acct: Account }) {
           <div className="rounded-xl border border-zinc-800 divide-y divide-zinc-800 text-sm">
             {users.map((u) => (
               <div key={u.username} className="px-3 py-2 flex justify-between gap-3">
-                <span>{u.username}{u.isAdmin ? <span className="text-xs text-lime-400"> admin</span> : ''}{u.mustChange ? <span className="text-xs text-amber-300"> temp password</span> : ''}</span>
+                <span>{u.username}{u.isAdmin ? <span className="text-xs text-lime-400"> admin</span> : ''}{u.isCoach ? <span className="text-xs text-sky-300"> coach</span> : ''}{u.mustChange ? <span className="text-xs text-amber-300"> temp password</span> : ''}</span>
                 <span className="text-xs text-zinc-500 text-right">joined {day(u.createdAt)} · last in {day(u.lastLogin)} · {u.sessions} signed in</span>
               </div>
             ))}
           </div>
         )}
-        <p className="text-[11px] text-zinc-600">“temp password” means they have not chosen their own yet. Resetting a password, removing a user and making an admin are still done with the server commands on the Pi (passwd, deluser, makeadmin). A password reset on the Pi does not ask the person to choose a new one.</p>
+        <p className="text-[11px] text-zinc-600">“temp password” means they have not chosen their own yet. Resetting a password, removing a user and making an admin or a coach are still done with the server commands on the Pi (passwd, deluser, makeadmin, makecoach). A password reset on the Pi does not ask the person to choose a new one.</p>
       </Card>
     </div>
   )

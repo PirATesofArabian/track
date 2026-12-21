@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useState } from 'react'
-import { clientData, coachRevert, coachSet, dropClient, getAccount, getLog, shareWith, stopSharing, type ClientRecords, type CoachValues, type Level, type LogEntry, type Shares } from '../lib/account'
+import { clientData, coachRevert, coachSet, dropClient, getAccount, getCoaches, getLog, shareWith, stopSharing, type ClientRecords, type CoachValues, type Level, type LogEntry, type Shares } from '../lib/account'
 import { bcaLine } from '../lib/bca'
 import { bcaOf, currentOf, macrosFor, plansOf, profileOf, suggest, summarize, type ClientSummary, type PlanSummary } from '../lib/coach'
 import { GOAL_HELP, GOAL_LABEL, GOAL_ORDER } from '../lib/body'
@@ -18,6 +18,10 @@ export function ShareTab({ shares, reload }: { shares: Shares | null; reload: ()
   const [level, setLevel] = useState<Level>('manage')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const [coaches, setCoaches] = useState<string[] | null>(null)
+  const token = acct.token // getAccount() is a new object on every render, so depending on it would ask the server again and again
+  useEffect(() => { getCoaches(getAccount()!).then(setCoaches).catch((e) => setErr((e as Error).message)) }, [token])
+  const free = (coaches ?? []).filter((c) => !shares?.sharedWith.some((s) => s.name === c)) // already chosen ones are listed above
   const run = async (f: () => Promise<unknown>) => { setBusy(true); setErr(''); try { await f(); await reload() } catch (e) { setErr((e as Error).message) } finally { setBusy(false) } }
   return (
     <Card className="space-y-3">
@@ -34,7 +38,12 @@ export function ShareTab({ shares, reload }: { shares: Shares | null; reload: ()
         </div>
       ))}
       <div className="space-y-2 border-t border-zinc-800 pt-3">
-        <input className={inputCls} placeholder="Coach's username" autoCapitalize="none" value={coach} onChange={(e) => setCoach(e.target.value)} />
+        {coaches && !free.length
+          ? <p className="text-xs text-zinc-500">{coaches.length ? 'You have chosen every coach there is.' : 'No coaches are set up on this server yet.'}</p>
+          : <select className={inputCls} aria-label="Choose a coach" value={coach} disabled={!coaches} onChange={(e) => setCoach(e.target.value)}>
+              <option value="">{coaches ? 'Choose a coach…' : 'Loading…'}</option>
+              {free.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>}
         <Chips<Level> value={level} onChange={setLevel} options={[{ v: 'manage', label: 'They set my targets' }, { v: 'view', label: 'View only' }]} />
         <Btn className="w-full" disabled={busy || !coach.trim()} onClick={() => run(async () => { await shareWith(acct, coach.trim(), level); setCoach('') })}>Share</Btn>
       </div>

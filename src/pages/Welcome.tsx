@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { announceAuth, authenticate, rememberGuest, sessionEnded, signOut } from '../lib/account'
+import { announceAuth, authenticate, rememberGuest, sessionEnded, signOut, signupOpen } from '../lib/account'
 import { syncNow } from '../lib/sync'
 import { Btn, Chips, inputCls } from '../lib/ui'
 
@@ -24,16 +24,18 @@ export default function Welcome() {
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [ended] = useState(sessionEnded)
+  const [open, setOpen] = useState(true) // can people create their own account on this server?
+  useEffect(() => { const t = setTimeout(() => void signupOpen(server).then((v) => { setOpen(v); if (!v) setMode('login') }), 300); return () => clearTimeout(t) }, [server])
   const m = role === 'admin' ? 'login' : mode // an admin account is made on the Pi, never here
 
   async function go() {
     setBusy(true); setErr('')
     try {
-      const a = await authenticate(m, server, user.trim(), pw)
+      const a = await authenticate(m, server, user.trim(), pw, role)
       if (role === 'admin' && !a.isAdmin) { await signOut(); throw new Error(`${a.username} is not an admin. Use the Client tab, or make this account an admin on the server.`) }
       localStorage.setItem('tracker-server', server.trim())
-      nav(a.isAdmin ? '/account?tab=users' : m === 'register' ? '/account?tab=about' : '/workout')
-      void syncNow()
+      nav(role === 'admin' ? '/account?tab=users' : m === 'register' ? '/account?tab=about' : '/workout')
+      if (!a.mustChange) void syncNow()
     } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
   }
 
@@ -51,7 +53,7 @@ export default function Welcome() {
             <button key={r} role="tab" aria-selected={role === r} onClick={() => { setRole(r); setErr('') }} className={`h-9 rounded-[.6rem] ${role === r ? 'bg-zinc-950 text-lime-400 font-medium' : 'text-zinc-400'}`}>{r === 'client' ? 'Client' : 'Admin'}</button>
           ))}
         </div>
-        {role === 'client' && <Chips value={mode} onChange={(v: 'login' | 'register') => { setMode(v); setErr('') }} options={[{ v: 'login', label: 'Sign in' }, { v: 'register', label: 'Create account' }]} />}
+        {role === 'client' && open && <Chips value={mode} onChange={(v: 'login' | 'register') => { setMode(v); setErr('') }} options={[{ v: 'login', label: 'Sign in' }, { v: 'register', label: 'Create account' }]} />}
         {ended && !err && <p className="text-xs text-amber-300">Your session ended. Sign in again.</p>}
         <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (user && pw && !busy) void go() }}>
           <input className={inputCls} placeholder="Username" aria-label="Username" autoCapitalize="none" autoCorrect="off" autoComplete="username" value={user} onChange={(e) => setUser(e.target.value)} />
@@ -67,6 +69,7 @@ export default function Welcome() {
         </form>
         {role === 'admin'
           ? <p className="text-[11px] text-zinc-600 text-center">The server decides who is an admin. Admin accounts are made on the Pi: <code>python3 server.py makeadmin NAME</code>.</p>
+          : !open ? <p className="text-[11px] text-zinc-500 text-center">New accounts are made by the admin of this server. Ask your coach for a username and a temporary password; you choose your own at first sign-in.</p>
           : m === 'register' && <p className="text-[11px] text-zinc-600 text-center">Next you fill in About me, so your coach knows who you are.</p>}
       </div>
 

@@ -113,7 +113,7 @@ export function syncNow(): Promise<void> {
 
 async function run() {
   const a = getAccount()
-  if (!a) return
+  if (!a || a.mustChange) return // a person who must still choose a password cannot sync yet
   setStatus({ running: true, error: '', pushed: 0, pulled: 0 })
   const state = load(a)
   const started = Date.now()
@@ -157,7 +157,7 @@ const POLL_MS = 5000, EDIT_MS = 2000, RETRY_MS = 30000
 let timer: ReturnType<typeof setTimeout> | undefined
 let failedAt = 0
 const soon = (ms: number) => {
-  if (!getAccount() || (typeof navigator !== 'undefined' && navigator.onLine === false)) return
+  if (!getAccount() || getAccount()?.mustChange || (typeof navigator !== 'undefined' && navigator.onLine === false)) return
   clearTimeout(timer)
   timer = setTimeout(() => { void syncNow().then(() => { failedAt = status.error ? Date.now() : 0 }) }, ms)
 }

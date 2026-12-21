@@ -1,0 +1,12 @@
+# Nightly copy of the database and photos. Installed with tracker-backup.timer; see server/README.md.
+[Unit]
+Description=Gym food tracker backup
+After=mnt-tracker.mount
+Requires=mnt-tracker.mount
+
+[Service]
+Type=oneshot
+User=pi
+WorkingDirectory=/mnt/ssd/tracker
+Environment=DB=/mnt/tracker/data/app.db PHOTO_DIR=/mnt/tracker/data/photos BACKUP_DIR=/mnt/ssd/backups/tracker-nightly
+ExecStart=/usr/bin/python3 server/server.py backup

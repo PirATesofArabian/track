@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Tiny account server for the gym-food-tracker. Standard library only (Python 3.9+), SQLite storage.
 
-  python3 server/server.py adduser NAME      create a user (asks for the password)
+  python3 server/server.py adduser NAME      create a user (asks for a temporary password; they must choose their own at first sign-in)
   python3 server/server.py passwd NAME       change a password (signs that user out everywhere)
   python3 server/server.py deluser NAME      delete a user and their sessions (never the last admin)
   python3 server/server.py makeadmin NAME    give a user admin rights
   python3 server/server.py rmadmin NAME      take admin rights away (never from the last admin)
+  python3 server/server.py forcechange NAME  make a user choose a new password at their next sign-in
+  python3 server/server.py backup            copy the database and every photo to BACKUP_DIR (run nightly by tracker-backup.timer)
   python3 server/server.py users             list users (A = admin)
   python3 server/server.py serve             run the server (default)
 
@@ -15,8 +17,8 @@ On first start, if there is no admin, one called "admin" is created with a rando
 It also serves the built app (../dist) so the app and the API share one origin.
 
 Environment: HOST (0.0.0.0), PORT (8787), DB (server/data/app.db), STATIC (dist), CORS_ORIGIN (unset = none),
-PHOTO_DIR (server/data/photos), PHOTO_QUOTA_MB (500 per account),
-SIGNUP (1; set 0 to close sign-up), ADMIN_CONTACT (text shown when a name is taken), ADMIN_PASSWORD (first-run admin password).
+PHOTO_DIR (server/data/photos), PHOTO_QUOTA_MB (500 per account), BACKUP_DIR (server/data/backups),
+SIGNUP (1; set 0 to close sign-up; admins can still add users in the app), ADMIN_CONTACT (text shown when a name is taken), ADMIN_PASSWORD (first-run admin password).
 """
 import getpass
 import datetime
@@ -50,7 +52,9 @@ SYNC_TABLES = {'customExercises', 'routines', 'customFoods', 'workouts', 'foodLo
                'settings', 'profile', 'goals', 'events', 'pain', 'memories', 'reports', 'kv', 'supplements', 'sleep', 'photos'}
 PHOTO_DIR = Path(os.environ.get('PHOTO_DIR', DB_PATH.parent / 'photos'))
 MAX_PHOTO = 10 * 1024 * 1024  # the app saves about 0.3 MB per photo (1440 px JPEG)
+BACKUP_DIR = Path(os.environ.get('BACKUP_DIR', DB_PATH.parent / 'backups'))
 PHOTO_QUOTA = int(os.environ.get('PHOTO_QUOTA_MB', '500')) * 1024 * 1024  # per account
+PENDING_OK = ('/api/health', '/api/me', '/api/password', '/api/logout', '/api/login', '/api/register')
 PHOTO_RE = re.compile(r'^/api/photo/([A-Za-z0-9_-]{1,64})$')
 # What a client who shares with a coach lets that coach read (never photos, notes to self, pain, memories or reports).
 COACH_TABLES = {'workouts', 'foodLog', 'bodyWeight', 'measurements', 'activity', 'water', 'settings', 'profile', 'routines', 'customExercises', 'goals'}
@@ -139,6 +143,8 @@ def connect():
         db.execute('ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0')
     if 'last_login' not in cols:
         db.execute('ALTER TABLE users ADD COLUMN last_login INTEGER')
+    if 'must_change' not in cols:  # 1 = an admin made this account with a temporary password: only /api/password works until they choose their own
+        db.execute('ALTER TABLE users ADD COLUMN must_change INTEGER NOT NULL DEFAULT 0')
     if 'level' not in {r['name'] for r in db.execute('PRAGMA table_info(shares)')}:  # 'view': read only. 'manage': the coach also sets goals and targets.
         db.execute("ALTER TABLE shares ADD COLUMN level TEXT NOT NULL DEFAULT 'view'")
     db.commit()
@@ -243,9 +249,24 @@ class Handler(BaseHTTPRequestHandler):
         if not auth.startswith('Bearer '):
             return None
         row = db.execute(
-            'SELECT u.id, u.username, u.is_admin, s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id '
+            'SELECT u.id, u.username, u.is_admin, u.must_change, s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id '
             'WHERE s.token_hash = ? AND s.expires_at > ?', (token_hash(auth[7:].strip()), int(time.time()))).fetchone()
         return row
+
+    def _pending(self, path):
+        """Someone who must still choose their own password can do nothing else until they have. True if this request was refused for that."""
+        if not path.startswith('/api/') or path in PENDING_OK or not self.headers.get('Authorization', '').startswith('Bearer '):
+            return False
+        db = connect()
+        try:
+            u = self._user(db)
+        finally:
+            db.close()
+        if not (u and u['must_change']):
+            return False
+        self.close_connection = True  # a body that was not read cannot be reused
+        self._json(403, {'error': 'Choose your own password first.', 'mustChange': True})
+        return True
 
     # -- verbs
     def do_OPTIONS(self):
@@ -257,7 +278,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == '/api/health':
-            return self._json(200, {'ok': True})
+            return self._json(200, {'ok': True, 'signup': SIGNUP})  # the sign-in screen hides "Create account" when it is closed
+        if self._pending(path):
+            return
         if path in ('/api/shares', '/api/coach/data', '/api/changes'):
             return self._coach_get(path)
         if path in ('/api/me', '/api/admin/users'):
@@ -267,16 +290,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not u:
                     return self._json(401, {'error': 'Not signed in.'})
                 if path == '/api/me':
-                    return self._json(200, {'username': u['username'], 'isAdmin': bool(u['is_admin'])})
+                    return self._json(200, {'username': u['username'], 'isAdmin': bool(u['is_admin']), 'mustChange': bool(u['must_change'])})
                 if not u['is_admin']:
                     return self._json(403, {'error': 'Admins only.'})
                 now = int(time.time())
                 rows = db.execute(
-                    'SELECT u.username, u.is_admin, u.created_at, u.last_login, '
+                    'SELECT u.username, u.is_admin, u.must_change, u.created_at, u.last_login, '
                     '(SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?) AS sessions '
                     'FROM users u ORDER BY u.id', (now,)).fetchall()
                 return self._json(200, {'users': [
-                    {'username': r['username'], 'isAdmin': bool(r['is_admin']), 'createdAt': r['created_at'], 'lastLogin': r['last_login'], 'sessions': r['sessions']}
+                    {'username': r['username'], 'isAdmin': bool(r['is_admin']), 'mustChange': bool(r['must_change']), 'createdAt': r['created_at'], 'lastLogin': r['last_login'], 'sessions': r['sessions']}
                     for r in rows]})
             finally:
                 db.close()
@@ -288,6 +311,8 @@ class Handler(BaseHTTPRequestHandler):
         self._static(path)
 
     def do_PUT(self):
+        if self._pending(urlsplit(self.path).path):
+            return
         m = PHOTO_RE.match(urlsplit(self.path).path)
         if not m:
             self.close_connection = True
@@ -341,6 +366,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if self._pending(path):
+            return
         if path == '/api/sync':
             return self._sync()
         self._data = self._body()  # always read, so a refused request cannot leave its body to be parsed as the next one
@@ -350,6 +377,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._register()
         if path == '/api/logout':
             return self._logout()
+        if path == '/api/password':
+            return self._password()
+        if path == '/api/admin/users':
+            return self._admin_add()
         if path in ('/api/share', '/api/unshare'):
             return self._share(path == '/api/share')
         if path in ('/api/coach/set', '/api/coach/revert'):
@@ -363,7 +394,7 @@ class Handler(BaseHTTPRequestHandler):
                    (token_hash(token), row['id'], str(self._data.get('device', ''))[:64], now, now + SESSION_DAYS * 86400))
         db.execute('UPDATE users SET last_login = ? WHERE id = ?', (now, row['id']))
         db.commit()
-        return {'token': token, 'username': row['username'], 'isAdmin': bool(row['is_admin']), 'expiresAt': now + SESSION_DAYS * 86400}
+        return {'token': token, 'username': row['username'], 'isAdmin': bool(row['is_admin']), 'mustChange': bool(row['must_change']), 'expiresAt': now + SESSION_DAYS * 86400}
 
     def _login(self):
         data = self._data
@@ -612,6 +643,64 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             db.close()
 
+    def _password(self):
+        """Change your own password. Needs the current one. Every other device is signed out; this one stays."""
+        data = self._data
+        if data is None:
+            return self._json(400, {'error': 'Bad request.'})
+        db = connect()
+        try:
+            u = self._user(db)
+            if not u:
+                return self._json(401, {'error': 'Not signed in.'})
+            old, new = str(data.get('current', '')), str(data.get('new', ''))
+            key = 'pw|%s' % u['username']
+            if throttled(key):
+                return self._json(429, {'error': 'Too many wrong passwords. Try again in 15 minutes.'}, {'Retry-After': str(FAIL_WINDOW)})
+            row = db.execute('SELECT * FROM users WHERE id = ?', (u['id'],)).fetchone()
+            if not check_password(row, old):
+                record_fail(key)
+                return self._json(401, {'error': 'Your current password is wrong.'})
+            clear_fails(key)
+            if len(new) < MIN_PASSWORD:
+                return self._json(400, {'error': 'Use a password of at least %d characters.' % MIN_PASSWORD})
+            if new == old:
+                return self._json(400, {'error': 'Choose a different password from the one you have now.'})
+            salt, h = hash_password(new)
+            db.execute('UPDATE users SET pw_salt = ?, pw_hash = ?, must_change = 0 WHERE id = ?', (salt, h, u['id']))
+            db.execute('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?', (u['id'], u['token_hash']))
+            db.commit()
+            return self._json(200, {'ok': True})
+        finally:
+            db.close()
+
+    def _admin_add(self):
+        """An admin creates an account with a temporary password; the person must choose their own at first sign-in. Works with sign-up closed."""
+        data = self._data
+        if data is None:
+            return self._json(400, {'error': 'Bad request.'})
+        db = connect()
+        try:
+            u = self._user(db)
+            if not u:
+                return self._json(401, {'error': 'Not signed in.'})
+            if not u['is_admin']:
+                return self._json(403, {'error': 'Admins only.'})
+            name, password = clean_name(str(data.get('username', ''))), str(data.get('password', ''))
+            if not name:
+                return self._json(400, {'error': 'Username: 1 to 32 letters, digits, dot, dash or underscore.'})
+            if len(password) < MIN_PASSWORD:
+                return self._json(400, {'error': 'Use a temporary password of at least %d characters.' % MIN_PASSWORD})
+            salt, h = hash_password(password)
+            try:
+                db.execute('INSERT INTO users (username, pw_salt, pw_hash, created_at, must_change) VALUES (?,?,?,?,1)', (name, salt, h, int(time.time())))
+            except sqlite3.IntegrityError:
+                return self._json(409, {'error': 'The username "%s" is already taken.' % name})
+            db.commit()
+            return self._json(201, {'ok': True, 'username': name})
+        finally:
+            db.close()
+
     def _logout(self):
         db = connect()
         try:
@@ -779,6 +868,57 @@ def apply_values(db, client_id, by, vals, today, kind='coach', note='', revert_o
 
 
 # ───────── default admin ─────────
+# ───────── backups ─────────
+def check_copy(integrity, users, live_users):
+    """A copy is good if SQLite says it is intact and it has at least as many users as the live database had after it (a user added during the copy can only make the live count bigger, not the copy's)."""
+    if integrity != 'ok' or users < live_users:
+        raise RuntimeError('The database copy did not check out (%s, %d of %d users). Nothing was replaced.' % (integrity, users, live_users))
+
+
+def backup(dest=None, day=None):
+    """One consistent copy of the whole database (every user, including ones added later) plus every photo.
+    db/app-YYYY-MM-DD.db is a snapshot made with SQLite's online backup, so it is safe while the server runs; running twice in a day replaces that day's copy.
+    photos/<account id>/<name> is a mirror: a photo's name is its identity and it is never changed, so only photos not yet copied are copied.
+    Nothing is ever deleted from the backup folder. Returns what it did, and raises if the copy does not check out."""
+    dest = Path(dest or BACKUP_DIR)
+    day = day or datetime.date.today().isoformat()
+    (dest / 'db').mkdir(parents=True, exist_ok=True)
+    final, part = dest / 'db' / ('app-%s.db' % day), dest / 'db' / ('app-%s.db.part' % day)
+    part.unlink(missing_ok=True)
+    src = sqlite3.connect(DB_PATH, timeout=30)
+    out = sqlite3.connect(part)
+    try:
+        src.backup(out)
+        out.commit()
+        users = out.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+        records = out.execute('SELECT COUNT(*) FROM records').fetchone()[0]
+        ok = out.execute('PRAGMA integrity_check').fetchone()[0]
+        live = src.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+    finally:
+        out.close()
+        src.close()
+    try:
+        check_copy(ok, users, live)
+    except RuntimeError:
+        part.unlink(missing_ok=True)  # a bad copy never replaces yesterday's good one
+        raise
+    os.replace(part, final)
+    copied = skipped = 0
+    if PHOTO_DIR.is_dir():
+        for d in sorted(p for p in PHOTO_DIR.iterdir() if p.is_dir()):
+            for f in sorted(p for p in d.iterdir() if p.is_file() and not p.name.endswith('.part')):
+                t = dest / 'photos' / d.name / f.name
+                if t.is_file() and t.stat().st_size == f.stat().st_size:
+                    skipped += 1
+                    continue
+                t.parent.mkdir(parents=True, exist_ok=True)
+                tmp = t.with_name(t.name + '.part')
+                shutil.copyfile(f, tmp)
+                os.replace(tmp, t)
+                copied += 1
+    return {'db': str(final), 'users': users, 'records': records, 'photosCopied': copied, 'photosAlreadyThere': skipped}
+
+
 def ensure_admin(db):
     """If nobody is an admin, make the user "admin". A new one gets a random password (or ADMIN_PASSWORD), shown once."""
     if db.execute('SELECT 1 FROM users WHERE is_admin = 1').fetchone():
@@ -823,6 +963,10 @@ def cli(argv):
         except KeyboardInterrupt:
             pass
         return
+    if cmd == 'backup':
+        r = backup()
+        print('Backed up %(users)d users and %(records)d records to %(db)s; photos: %(photosCopied)d copied, %(photosAlreadyThere)d already there.' % r)
+        return
     db = connect()
     try:
         if cmd == 'users':
@@ -839,9 +983,14 @@ def cli(argv):
             if db.execute('SELECT 1 FROM users WHERE username = ?', (name,)).fetchone():
                 sys.exit('%s already exists.' % name)
             salt, h = hash_password(ask_password())
-            db.execute('INSERT INTO users (username, pw_salt, pw_hash, created_at) VALUES (?,?,?,?)', (name, salt, h, int(time.time())))
+            db.execute('INSERT INTO users (username, pw_salt, pw_hash, created_at, must_change) VALUES (?,?,?,?,1)', (name, salt, h, int(time.time())))
             db.commit()
-            print('Created %s.' % name)
+            print('Created %s. This is a temporary password: they must choose their own when they first sign in.' % name)
+        elif cmd == 'forcechange':
+            if not db.execute('UPDATE users SET must_change = 1 WHERE username = ?', (name,)).rowcount:
+                sys.exit('No such user.')
+            db.commit()
+            print('%s must choose a new password at their next sign-in.' % name)
         elif cmd == 'passwd':
             row = db.execute('SELECT id FROM users WHERE username = ?', (name,)).fetchone()
             if not row:

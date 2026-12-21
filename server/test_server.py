@@ -58,7 +58,7 @@ class T(unittest.TestCase):
         s, d, _ = self.call('POST', '/api/login', {'username': ' Yash ', 'password': 'correct horse', 'device': 'phone'})
         self.assertEqual(s, 200)
         tok = d['token']
-        self.assertEqual(self.call('GET', '/api/me', token=tok)[1], {'username': 'yash', 'isAdmin': False})
+        self.assertEqual(self.call('GET', '/api/me', token=tok)[1], {'username': 'yash', 'isAdmin': False, 'mustChange': False})
         db = server.connect()
         stored = db.execute('SELECT token_hash FROM sessions').fetchone()[0]
         db.close()
@@ -93,7 +93,7 @@ class T(unittest.TestCase):
     def test_register_and_taken(self):
         s, d, _ = self.call('POST', '/api/register', {'username': ' Sam ', 'password': 'longenough1'})
         self.assertEqual((s, d['username'], d['isAdmin']), (201, 'sam', False))
-        self.assertEqual(self.call('GET', '/api/me', token=d['token'])[1], {'username': 'sam', 'isAdmin': False})
+        self.assertEqual(self.call('GET', '/api/me', token=d['token'])[1], {'username': 'sam', 'isAdmin': False, 'mustChange': False})
         s, d, _ = self.call('POST', '/api/register', {'username': 'SAM', 'password': 'otherpass12'})
         self.assertEqual(s, 409)
         self.assertIn('already taken', d['error'])
@@ -119,6 +119,146 @@ class T(unittest.TestCase):
         _, u, _ = self.call('POST', '/api/login', {'username': 'yash', 'password': 'correct horse'})
         self.assertEqual(self.call('GET', '/api/admin/users', token=u['token'])[0], 403)
         self.assertEqual(self.call('GET', '/api/admin/users')[0], 401)
+
+    def test_admin_adds_user_who_must_change_password(self):
+        _, adm, _ = self.call('POST', '/api/login', {'username': 'admin', 'password': os.environ['ADMIN_PASSWORD']})
+        a = adm['token']
+        _, yash, _ = self.call('POST', '/api/login', {'username': 'yash', 'password': 'correct horse'})
+        # only an admin can add a user, and bad input is refused
+        self.assertEqual(self.call('POST', '/api/admin/users', {'username': 'x1', 'password': 'temp-pass-1'})[0], 401)
+        self.assertEqual(self.call('POST', '/api/admin/users', {'username': 'x1', 'password': 'temp-pass-1'}, yash['token'])[0], 403)
+        self.assertEqual(self.call('POST', '/api/admin/users', {'username': 'bad name', 'password': 'temp-pass-1'}, a)[0], 400)
+        self.assertEqual(self.call('POST', '/api/admin/users', {'username': 'x1', 'password': 'short'}, a)[0], 400)
+        self.assertEqual(self.call('POST', '/api/admin/users', {'username': 'YASH', 'password': 'temp-pass-1'}, a)[0], 409)
+        # it works with sign-up closed, and the health reply says it is closed
+        server.SIGNUP = False
+        try:
+            self.assertEqual(self.call('GET', '/api/health')[1], {'ok': True, 'signup': False})
+            self.assertEqual(self.call('POST', '/api/register', {'username': 'x9', 'password': 'temp-pass-1'})[0], 403)
+            s, d, _ = self.call('POST', '/api/admin/users', {'username': ' Anu ', 'password': 'temp-pass-1'}, a)
+            self.assertEqual((s, d), (201, {'ok': True, 'username': 'anu'}))
+        finally:
+            server.SIGNUP = True
+        self.assertEqual(self.call('GET', '/api/health')[1], {'ok': True, 'signup': True})
+        users = {u['username']: u for u in self.call('GET', '/api/admin/users', token=a)[1]['users']}
+        self.assertTrue(users['anu']['mustChange'])
+        self.assertFalse(users['yash']['mustChange'])
+        # she signs in with the temporary password and is told to choose her own; two devices
+        s, d, _ = self.call('POST', '/api/login', {'username': 'anu', 'password': 'temp-pass-1', 'device': 'phone'})
+        self.assertEqual((s, d['mustChange']), (200, True))
+        t1 = d['token']
+        t2 = self.call('POST', '/api/login', {'username': 'anu', 'password': 'temp-pass-1', 'device': 'laptop'})[1]['token']
+        self.assertEqual(self.call('GET', '/api/me', token=t1)[1]['mustChange'], True)
+        # until then nothing else works: data, sharing, photos, the admin list, even sign-out of nothing else
+        for method, path, body in (('POST', '/api/sync', {'cursor': 0, 'changes': []}), ('GET', '/api/shares', None), ('GET', '/api/changes', None),
+                                   ('POST', '/api/share', {'coach': 'yash', 'level': 'view'}), ('GET', '/api/photo/abc123', None), ('GET', '/api/admin/users', None)):
+            s, d, _ = self.call(method, path, body, t1)
+            self.assertEqual((s, d.get('mustChange')), (403, True), path)
+        self.assertEqual(self.put('abc123', b'\xff\xd8\xff\xe0' + b'x' * 10, t1)[0], 403)
+        # a wrong current password, a short one and the same one are refused, and change nothing
+        self.assertEqual(self.call('POST', '/api/password', {'current': 'nope-nope-1', 'new': 'my-own-pass-1'}, t1)[0], 401)
+        self.assertEqual(self.call('POST', '/api/password', {'current': 'temp-pass-1', 'new': 'short'}, t1)[0], 400)
+        self.assertEqual(self.call('POST', '/api/password', {'current': 'temp-pass-1', 'new': 'temp-pass-1'}, t1)[0], 400)
+        self.assertEqual(self.call('POST', '/api/password', {'current': 'temp-pass-1', 'new': 'my-own-pass-1'})[0], 401)  # not signed in
+        self.assertEqual(self.call('GET', '/api/me', token=t1)[1]['mustChange'], True)
+        # choosing her own: this device stays in, the other is signed out, the old password stops working
+        self.assertEqual(self.call('POST', '/api/password', {'current': 'temp-pass-1', 'new': 'my-own-pass-1'}, t1)[0], 200)
+        self.assertEqual(self.call('GET', '/api/me', token=t1)[1], {'username': 'anu', 'isAdmin': False, 'mustChange': False})
+        self.assertEqual(self.call('GET', '/api/me', token=t2)[0], 401)
+        self.assertEqual(self.call('POST', '/api/sync', {'cursor': 0, 'changes': []}, t1)[0], 200)
+        self.assertEqual(self.call('POST', '/api/login', {'username': 'anu', 'password': 'temp-pass-1'})[0], 401)
+        s, d, _ = self.call('POST', '/api/login', {'username': 'anu', 'password': 'my-own-pass-1'})
+        self.assertEqual((s, d['mustChange']), (200, False))
+        # anyone can change their own password later, and an old account never had to
+        self.assertEqual(self.call('POST', '/api/password', {'current': 'correct horse', 'new': 'another horse 2'}, yash['token'])[0], 200)
+        self.assertEqual(self.call('POST', '/api/password', {'current': 'another horse 2', 'new': 'correct horse'}, yash['token'])[0], 200)
+
+    def test_backup(self):
+        import shutil as sh
+        import sqlite3 as sq
+        dest = os.path.join(tmp, 'bk')
+        sh.rmtree(dest, ignore_errors=True)
+        _, adm, _ = self.call('POST', '/api/login', {'username': 'admin', 'password': os.environ['ADMIN_PASSWORD']})
+        # a user with a record and a photo
+        s, u, _ = self.call('POST', '/api/register', {'username': 'bk1', 'password': 'longenough1'})
+        self.call('POST', '/api/sync', {'cursor': 0, 'changes': [{'uid': 'water:2026-12-20', 'tbl': 'water', 'data': {'date': '2026-12-20', 'ml': 500}, 'updatedAt': int(time.time() * 1000), 'deleted': False}]}, u['token'])
+        self.assertEqual(self.put('bkphoto1', b'\xff\xd8\xff\xe0' + b'a' * 50, u['token'])[0], 200)
+        r = server.backup(dest, '2026-12-21')
+        self.assertEqual((r['photosCopied'], r['photosAlreadyThere']), (self.photo_count(), 0))
+        self.assertGreaterEqual(r['users'], 3)
+        # the copy is a real database with the same users and records, and it passes SQLite's own check
+        c = sq.connect(os.path.join(dest, 'db', 'app-2026-12-21.db'))
+        names = {x[0] for x in c.execute('SELECT username FROM users')}
+        self.assertTrue({'admin', 'yash', 'bk1'} <= names)
+        self.assertEqual(c.execute('SELECT COUNT(*) FROM records').fetchone()[0], r['records'])
+        self.assertEqual(c.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+        c.close()
+        self.assertFalse([f for f in os.listdir(os.path.join(dest, 'db')) if f.endswith('.part')])
+        uid = [str(x) for x in os.listdir(os.path.join(dest, 'photos'))]
+        self.assertTrue(any(os.path.exists(os.path.join(dest, 'photos', d, 'bkphoto1')) for d in uid))
+        # a user added later is in the next night's copy; photos already copied are not copied again
+        self.call('POST', '/api/register', {'username': 'bk2', 'password': 'longenough1'})
+        r2 = server.backup(dest, '2026-12-22')
+        self.assertEqual(r2['photosCopied'], 0)
+        self.assertEqual(r2['photosAlreadyThere'], r['photosCopied'])
+        c = sq.connect(os.path.join(dest, 'db', 'app-2026-12-22.db'))
+        self.assertIn('bk2', {x[0] for x in c.execute('SELECT username FROM users')})
+        c.close()
+        c = sq.connect(os.path.join(dest, 'db', 'app-2026-12-21.db'))
+        self.assertNotIn('bk2', {x[0] for x in c.execute('SELECT username FROM users')})  # yesterday's copy is untouched
+        c.close()
+        # a new photo is picked up; deleting a photo or a user on the server never deletes it from the backup
+        self.assertEqual(self.put('bkphoto2', b'\xff\xd8\xff\xe0' + b'b' * 50, u['token'])[0], 200)
+        self.assertEqual(server.backup(dest, '2026-12-22')['photosCopied'], 1)
+        (server.PHOTO_DIR / str(self.uid_of('bk1')) / 'bkphoto1').unlink()
+        server.backup(dest, '2026-12-23')
+        self.assertTrue(any(os.path.exists(os.path.join(dest, 'photos', d, 'bkphoto1')) for d in uid))
+        self.assertEqual(sorted(os.listdir(os.path.join(dest, 'db'))), ['app-2026-12-21.db', 'app-2026-12-22.db', 'app-2026-12-23.db'])
+        # the same day twice replaces that day's file, without a leftover
+        server.backup(dest, '2026-12-23')
+        self.assertEqual(len(os.listdir(os.path.join(dest, 'db'))), 3)
+        # a bad copy is refused: SQLite says it is damaged, or it has fewer users than the live database
+        self.assertIsNone(server.check_copy('ok', 5, 5))
+        self.assertIsNone(server.check_copy('ok', 6, 5))
+        with self.assertRaises(RuntimeError):
+            server.check_copy('page 3 is corrupt', 5, 5)
+        with self.assertRaises(RuntimeError):
+            server.check_copy('ok', 0, 5)
+        # and when the check fails inside backup(), yesterday's good file is kept and no .part is left behind
+        good = open(os.path.join(dest, 'db', 'app-2026-12-23.db'), 'rb').read()
+        real = server.check_copy
+        server.check_copy = lambda *a: real('damaged', 1, 1)
+        try:
+            with self.assertRaises(RuntimeError):
+                server.backup(dest, '2026-12-23')
+        finally:
+            server.check_copy = real
+        self.assertEqual(open(os.path.join(dest, 'db', 'app-2026-12-23.db'), 'rb').read(), good)
+        self.assertEqual(sorted(os.listdir(os.path.join(dest, 'db'))), ['app-2026-12-21.db', 'app-2026-12-22.db', 'app-2026-12-23.db'])
+
+    def photo_count(self):
+        return sum(len([f for f in files if not f.endswith('.part')]) for _, _, files in os.walk(server.PHOTO_DIR))
+
+    def uid_of(self, name):
+        db = server.connect()
+        try:
+            return db.execute('SELECT id FROM users WHERE username = ?', (name,)).fetchone()[0]
+        finally:
+            db.close()
+
+    def test_forcechange_cli(self):
+        db = server.connect()
+        salt, h = server.hash_password('longenough1')
+        db.execute('INSERT INTO users (username, pw_salt, pw_hash, created_at) VALUES (?,?,?,?)', ('old1', salt, h, int(time.time())))
+        db.commit()
+        db.close()
+        self.assertEqual(self.call('POST', '/api/login', {'username': 'old1', 'password': 'longenough1'})[1]['mustChange'], False)
+        server.cli(['forcechange', 'OLD1'])
+        s, d, _ = self.call('POST', '/api/login', {'username': 'old1', 'password': 'longenough1'})
+        self.assertEqual((s, d['mustChange']), (200, True))
+        self.assertEqual(self.call('POST', '/api/sync', {'cursor': 0, 'changes': []}, d['token'])[0], 403)
+        with self.assertRaises(SystemExit):
+            server.cli(['forcechange', 'nobody-here'])
 
     def test_refused_post_does_not_desync(self):
         # a POST to an unknown path must still have its body read, or the next request on the connection is garbage

@@ -2,7 +2,7 @@
 const KEY = 'tracker-account'
 const SYNC_KEY = 'tracker-sync' // sync.ts keeps its cursor here; a new sign-in must start from zero so it re-reads and re-sends everything
 
-export type Account = { server: string; token: string; username: string; expiresAt: number; isAdmin?: boolean }
+export type Account = { server: string; token: string; username: string; expiresAt: number; isAdmin?: boolean; mustChange?: boolean; view?: 'client' | 'admin' }
 
 export const getAccount = (): Account | null => {
   try {
@@ -33,8 +33,15 @@ async function call(server: string, path: string, init?: RequestInit) {
   let r: Response
   try { r = await fetch(`${clean(server)}${path}`, init) } catch { throw new ApiError('Cannot reach the server. Check the address and that you are on the same network or Tailscale.', 0) }
   const body = await r.json().catch(() => ({}))
-  if (!r.ok) throw new ApiError((body as { error?: string }).error ?? `Server error ${r.status}`, r.status)
+  if (!r.ok) {
+    if (r.status === 403 && (body as { mustChange?: boolean }).mustChange) markMustChange() // an older session of a person who has to choose a password
+    throw new ApiError((body as { error?: string }).error ?? `Server error ${r.status}`, r.status)
+  }
   return body as Record<string, unknown>
+}
+function markMustChange() {
+  const a = getAccount()
+  if (a && !a.mustChange) { localStorage.setItem(KEY, JSON.stringify({ ...a, mustChange: true })); announceAuth() }
 }
 
 /** An authenticated JSON POST to the account's server. */
@@ -57,9 +64,10 @@ export async function downloadPhoto(a: Account, name: string): Promise<Blob | nu
 const post = (server: string, path: string, body: object) => call(server, path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, device: navigator.platform || 'browser' }) })
 
 /** mode 'register' creates the account (the server says so if the name is taken). */
-export async function authenticate(mode: 'login' | 'register', server: string, username: string, password: string): Promise<Account> {
+/** `view`: which tab of the welcome page was used. An admin who signs in as a client gets the client and coach tabs; as an admin, only the admin ones. The server decides who is an admin; this only picks what is shown. */
+export async function authenticate(mode: 'login' | 'register', server: string, username: string, password: string, view: 'client' | 'admin' = 'client'): Promise<Account> {
   const d = await post(server, mode === 'login' ? '/api/login' : '/api/register', { username, password })
-  const a: Account = { server: clean(server), token: d.token as string, username: d.username as string, expiresAt: d.expiresAt as number, isAdmin: !!d.isAdmin }
+  const a: Account = { server: clean(server), token: d.token as string, username: d.username as string, expiresAt: d.expiresAt as number, isAdmin: !!d.isAdmin, mustChange: !!d.mustChange, view: d.isAdmin ? view : 'client' }
   localStorage.removeItem(SYNC_KEY)
   localStorage.removeItem(COACHED_KEY)
   localStorage.setItem(KEY, JSON.stringify(a))
@@ -67,10 +75,25 @@ export async function authenticate(mode: 'login' | 'register', server: string, u
   return a // the caller moves to the right page, then calls announceAuth(): announcing first would show the app at the old address
 }
 
-export type AdminUser = { username: string; isAdmin: boolean; createdAt: number; lastLogin: number | null; sessions: number }
+export type AdminUser = { username: string; isAdmin: boolean; mustChange: boolean; createdAt: number; lastLogin: number | null; sessions: number }
 export async function adminUsers(a: Account): Promise<AdminUser[]> {
   const d = await call(a.server, '/api/admin/users', { headers: { Authorization: `Bearer ${a.token}` } })
   return d.users as AdminUser[]
+}
+
+/** An admin creates an account with a temporary password; the person must choose their own when they first sign in. Works with sign-up closed. */
+export const adminAddUser = (a: Account, username: string, password: string) => apiPost(a, '/api/admin/users', { username, password })
+
+/** Change your own password (needs the current one). Your other devices are signed out. Clears the "choose your own" requirement. */
+export async function changePassword(a: Account, current: string, next: string) {
+  await apiPost(a, '/api/password', { current, new: next })
+  localStorage.setItem(KEY, JSON.stringify({ ...a, mustChange: false }))
+  announceAuth()
+}
+
+/** Whether people can create their own account on this server. Unknown (offline, old server) counts as open: the server decides when they try. */
+export async function signupOpen(server: string): Promise<boolean> {
+  try { return (await call(server, '/api/health')).signup !== false } catch { return true }
 }
 
 export type Level = 'view' | 'manage'

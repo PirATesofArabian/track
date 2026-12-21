@@ -8,6 +8,7 @@ import HowPage from './pages/How'
 import Ab60Page from './pages/Ab60'
 import AccountPage from './pages/Account'
 import Welcome from './pages/Welcome'
+import ChoosePassword from './pages/Password'
 import { useAuth } from './lib/hooks'
 import { UndoHost } from './lib/undo'
 
@@ -24,6 +25,7 @@ const tabs = [
 export default function App() {
   const { acct, guest } = useAuth()
   if (!acct && !guest) return <Welcome />
+  if (acct?.mustChange) return <ChoosePassword />
   return (
     <div className="mx-auto max-w-md min-h-screen pb-24 px-4 pt-[max(1rem,env(safe-area-inset-top))]">
       <Routes>

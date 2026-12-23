@@ -10,6 +10,7 @@ import WeightWhy from './WeightWhy'
 import PhotosCard from './Photos'
 import { SleepCard, SupplementsCard } from './Recovery'
 import { BCA_FIELDS, bcaErrors, bcaLine, bcaMeasurement, latestBca } from '../lib/bca'
+import { planToTarget } from '../lib/targetplan'
 import { fmtInt, prettyDate, round0, round1, shiftDate, todayStr } from '../lib/util'
 
 const VERDICT: Record<string, string> = { on_track: 'On track', too_fast: 'Too fast', too_slow: 'Too slow', wrong_way: 'Going the wrong way' }
@@ -161,6 +162,8 @@ export default function BodyPage() {
         })()}
       </Card>
 
+      {s.energy && s.kg && !coached.length && <TargetPlanCard kg={s.kg} energy={s.energy} heightCm={profile.heightCm} settings={settings} today={today} />}
+
       <SupplementsCard />
       <SleepCard />
       <PhotosCard />
@@ -179,6 +182,43 @@ export default function BodyPage() {
         )}
       </Sheet>
     </div>
+  )
+}
+
+/** Calories to reach your weight goal by its date. A suggestion only: nothing changes until you press Apply. Hidden while a coach sets your targets. */
+function TargetPlanCard({ kg, energy: e, heightCm, settings, today }: { kg: number; energy: NonNullable<ReturnType<typeof bodySnapshot>['energy']>; heightCm?: number; settings: ReturnType<typeof useSettings>; today: string }) {
+  const goal = useLiveQuery(async () => (await db.goals.toArray()).filter((g) => g.kind === 'body_weight' && !g.achievedAt).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null, [])
+  if (!goal) return null
+  const plan = planToTarget({ kg, targetKg: goal.targetValue, targetDate: goal.targetDate, today, tdee: e.tdee, bmr: e.bmr, heightCm })
+  const dateTxt = goal.targetDate ? prettyDate(goal.targetDate, { day: 'numeric', month: 'short', year: 'numeric' }) : ''
+  const r2 = (v: number) => Math.round(v * 100) / 100
+  const sg = (v: number) => `${v > 0 ? '+' : ''}${r2(v)}`
+  let body: React.ReactNode
+  if (plan.status === 'hold') body = <p className="text-sm text-zinc-300">You are within 0.5 kg of {goal.targetValue} kg. Nothing to plan; eat near maintenance ({fmtInt(e.tdee)} kcal).</p>
+  else if (plan.status === 'no_date') body = <p className="text-sm text-zinc-300">Add a date to your {goal.targetValue} kg goal (Progress → Goals) and this works out the calories to reach it.</p>
+  else if (plan.status === 'date_passed') body = <p className="text-sm text-zinc-300">The date on your {goal.targetValue} kg goal has passed. Pick a new date in Progress → Goals.</p>
+  else if (plan.status === 'target_too_low') body = <p className="text-sm text-zinc-300">{goal.targetValue} kg would be a BMI of {plan.bmi}, under 18.5. This will not plan calories towards it. Choose a higher target in Progress → Goals.</p>
+  else {
+    const m = splitMacros(plan.kcal, kg, e.proteinG)
+    const same = plan.kcal === settings.kcal && e.proteinG === settings.p && m.carbs === settings.c && m.fat === settings.f
+    body = (
+      <div className="space-y-2">
+        <div className="flex justify-between items-baseline"><p className="text-sm font-medium">{kg > goal.targetValue ? 'Lose' : 'Gain'} {round1(Math.abs(kg - goal.targetValue))} kg by {dateTxt}</p><p className="text-lg font-semibold tabular-nums">{fmtInt(plan.kcal)} kcal</p></div>
+        <p className="text-sm">{plan.perDay === 0 ? 'Maintenance' : `${plan.perDay > 0 ? '+' : '−'}${fmtInt(Math.abs(plan.perDay))} kcal vs maintenance`} → about <b>{sg(plan.pace)} kg/week</b>. The date needs {sg(plan.requiredPace)} kg/week over {round1(plan.weeks)} weeks.</p>
+        {plan.status === 'too_fast' && (
+          <p className="text-xs text-amber-300">{plan.limitedBy === 'floor' ? 'Going any lower would drop under the calorie floor (your resting burn, never under 1,200).' : `That date needs more than ${plan.direction === 'lose' ? '1%' : '0.5%'} of your body weight a week, which costs muscle when losing and is mostly fat when gaining.`} At this safe number you reach {goal.targetValue} kg around <b>{plan.earliestDate ? prettyDate(plan.earliestDate, { day: 'numeric', month: 'short', year: 'numeric' }) : 'a later date'}</b>. Move the date, or accept the later one.</p>
+        )}
+        <p className="text-xs text-zinc-400">Protein {e.proteinG} g · Carbs {m.carbs} g · Fat {m.fat} g</p>
+        <Btn className="w-full" disabled={same} onClick={async () => { await db.settings.put({ ...settings, kcal: plan.kcal, p: e.proteinG, c: m.carbs, f: m.fat }) }}>{same ? 'This is your goal now' : 'Apply as my daily goals'}</Btn>
+      </div>
+    )
+  }
+  return (
+    <Card className="space-y-2">
+      <h3 className="font-semibold">Plan to my target date</h3>
+      {body}
+      <p className="text-xs text-zinc-500">Maintenance minus (or plus) the daily calories the date needs, at 7,700 kcal per kg (Wishnofsky, 1958). That figure overstates change after the first weeks (Hall et al., 2011), so watch your 7-day average: if it is not moving as shown after 2–3 weeks, change intake by 100–150 kcal. The limits (1% of body weight a week when losing, 0.5% when gaining, the calorie floor and a BMI of 18.5) are this app's own. Nothing changes until you press Apply.</p>
+    </Card>
   )
 }
 

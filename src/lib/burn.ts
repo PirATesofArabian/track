@@ -88,6 +88,20 @@ export function daySteps(rows: StepRow[], heightCm?: number) {
   return { total: entries + (hasDayTotal ? 0 : cardio), entries, cardio, cardioIncluded: hasDayTotal && cardio > 0 }
 }
 
+type KcalRow = StepRow & { kcal: number; kcalSource?: string }
+/**
+ * One day's active calories from steps and cardio, the same on every screen. A step row counts what was saved on it (so calories typed from a watch win);
+ * only a row saved with no calories (no body weight then) is estimated now. When a whole-day total already contains a walk or run, that run's share of
+ * the steps is taken out of the step calories, and the run's own calories are added instead, so the run is not paid for twice.
+ */
+export function activeKcal(rows: KcalRow[], weightKg: number | null, heightCm?: number) {
+  const ds = daySteps(rows, heightCm)
+  let steps = rows.filter((r) => r.kind === 'steps').reduce((n, r) => n + (r.kcalSource === 'typed' || r.kcal > 0 ? r.kcal : weightKg ? stepsKcal(r.steps ?? 0, weightKg, heightCm)?.kcal ?? 0 : 0), 0)
+  if (ds.cardioIncluded && ds.entries > 0) steps *= 1 - Math.min(1, ds.cardio / ds.entries)
+  const cardio = rows.filter((r) => r.kind === 'cardio').reduce((n, r) => n + (r.kcal ?? 0), 0)
+  return { steps: Math.round(steps), cardio: Math.round(cardio), total: Math.round(steps + cardio) }
+}
+
 /** Weight training: MET 3.5–6 scaled by the share of sets taken within 2 RIR. */
 export function liftingKcal(minutes: number, weightKg: number, hardShare: number | null): Estimate | null {
   if (!(minutes > 0) || !(weightKg > 0)) return null

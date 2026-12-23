@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type ActivityLog } from '../lib/db'
-import { ACTIVITIES, cardioKcal, cardioSteps, daySteps, stepsKcal, strideM, type ActivityId, type Effort } from '../lib/burn'
+import { ACTIVITIES, activeKcal, cardioKcal, cardioSteps, daySteps, stepsKcal, strideM, type ActivityId, type Effort } from '../lib/burn'
 import { Bar, Btn, Card, Chart, Chips, Empty, Field, NumInput, Sheet, Stat, inputCls } from '../lib/ui'
 import { deleteWithUndo } from '../lib/undo'
 import { useProfile, useSettings } from '../lib/hooks'
@@ -26,11 +26,10 @@ export default function ActivityPage() {
   const cardio = logs.filter((l) => l.kind === 'cardio')
   const ds = daySteps(logs, profile.heightCm)
   const totalSteps = ds.total
-  const stepsK = steps.reduce((a, l) => a + l.kcal, 0)
-  const cardioK = cardio.reduce((a, l) => a + l.kcal, 0)
+  const kg = weightOn(weights, date)
+  const { steps: stepsK, cardio: cardioK } = activeKcal(logs, kg, profile.heightCm)
   const liftK = workouts.filter((w) => w.finishedAt).reduce((a, w) => a + (workoutKcal(w, weights)?.kcal ?? 0), 0)
   const total = stepsK + cardioK + liftK
-  const kg = weightOn(weights, date)
 
   const days30 = useMemo(() => {
     const byDate = new Map<string, ActivityLog[]>()
@@ -108,7 +107,7 @@ export default function ActivityPage() {
         <div className="grid grid-cols-3 gap-2">
           <Stat label="Weights" value={fmtInt(liftK)} /><Stat label="Cardio" value={fmtInt(cardioK)} /><Stat label="Steps" value={fmtInt(stepsK)} />
         </div>
-        <p className="text-xs text-zinc-500">Active calories are those above what your body burns at rest, so they add to your daily target. {kg ? '' : 'Log your body weight for estimates. '}Estimates can be off; type a number from a watch to override.</p>
+        <p className="text-xs text-zinc-500">Active calories are those above what your body burns at rest. They are shown for information and do not change your calorie goal. {ds.cardioIncluded ? 'A run inside your whole-day step total is counted once: its share is taken out of the steps. ' : ''}{kg ? '' : 'Log your body weight for estimates. '}Estimates can be off; type a number from a watch to override.</p>
       </Card>
 
       <Card className="space-y-2">

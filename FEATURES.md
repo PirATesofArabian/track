@@ -57,6 +57,7 @@ A private, free, single-user workout and Indian food tracker. A personal rebuild
 - **Steps** as a day total or at a time of day, **cardio and runs**, and a burned-calories summary (Ported estimators).
 - **Estimators:** ACSM walking, running and cycling equations, MET compendium values, steps to distance to kcal (stride about 0.414 × height).
 - A number you type always replaces the estimate.
+- **One calculation on every screen (Built):** `activeKcal` in `lib/burn.ts` gives the day's step and cardio calories to both the Steps tab and the Day tab, so they always agree, and calories typed from a watch are used as typed. When a whole-day step total already contains a walk or run, that run's share of the steps is taken out of the step calories and the run's own calories are added, so a run is not counted twice (a 5 km run plus a 10,000-step day was 671 kcal, now 471). The share is worked out from step counts, so it is approximate. These active calories are shown for information; they do not change your calorie goal. Tested in `scripts/steps-check.ts` (21 checks); **not tried in a browser or on a phone**.
 
 ## Body
 

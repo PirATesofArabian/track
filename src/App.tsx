@@ -9,10 +9,12 @@ import Ab60Page from './pages/Ab60'
 import AccountPage from './pages/Account'
 import Welcome from './pages/Welcome'
 import ChoosePassword from './pages/Password'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useAuth } from './lib/hooks'
 import { refreshMe } from './lib/account'
+import { captureSource, track } from './lib/visits'
 import { UndoHost } from './lib/undo'
+import GuestNudge from './lib/GuestNudge'
 
 const tabs = [
   { to: '/workout', label: 'Lift', icon: '🏋️' },
@@ -27,6 +29,8 @@ const tabs = [
 export default function App() {
   const { acct, guest } = useAuth()
   const token = acct?.token
+  const [hideNote, setHideNote] = useState(() => sessionStorage.getItem('tracker-guest-note') === '1')
+  useEffect(() => { captureSource(); track('visit') }, [])
   useEffect(() => { // an admin made after sign-in, or a forced password change, shows up without signing in again
     if (!token) return
     void refreshMe()
@@ -38,6 +42,12 @@ export default function App() {
   if (acct?.mustChange) return <ChoosePassword />
   return (
     <div className="mx-auto max-w-md min-h-screen pb-24 px-4 pt-[max(1rem,env(safe-area-inset-top))]">
+      {!acct && guest && !hideNote && (
+        <div className="mb-3 flex items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 p-2.5 text-[11px] text-amber-200" role="note">
+          <p className="flex-1">Not signed in: what you log is kept only in this browser and can be lost. <NavLink to="/account" className="underline">Get an account</NavLink></p>
+          <button className="px-1 text-amber-300" aria-label="Dismiss" onClick={() => { sessionStorage.setItem('tracker-guest-note', '1'); setHideNote(true) }}>✕</button>
+        </div>
+      )}
       <Routes>
         <Route path="/workout" element={<WorkoutPage />} />
         <Route path="/food" element={<FoodPage />} />
@@ -60,6 +70,7 @@ export default function App() {
         </div>
       </nav>
       <UndoHost />
+      {!acct && guest && <GuestNudge />}
     </div>
   )
 }

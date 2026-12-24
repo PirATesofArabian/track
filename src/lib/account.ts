@@ -49,7 +49,7 @@ export function ownsDevice(o: Owner, a: { username: string; id?: number; created
 }
 
 /** '192.168.1.13:8787' becomes 'http://192.168.1.13:8787'; an empty address means the one this app was loaded from. */
-const clean = (s: string) => { const v = s.trim().replace(/\/+$/, ''); return v && !/^https?:\/\//i.test(v) ? `http://${v}` : v }
+export const clean = (s: string) => { const v = s.trim().replace(/\/+$/, ''); return v && !/^https?:\/\//i.test(v) ? `http://${v}` : v }
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message) }
@@ -109,6 +109,10 @@ export function startSession(a: Account) {
 }
 
 export type AdminUser = { username: string; isAdmin: boolean; isCoach: boolean; mustChange: boolean; createdAt: number; lastLogin: number | null; sessions: number }
+export type VisitStats = { days: number; totals: Record<string, number>; perDay: [string, number][]; byTimezone: [string, number][]; byDevice: [string, number][]; bySource: [string, number][]; byLanguage: [string, number][] }
+export async function visitStats(a: Account): Promise<VisitStats> {
+  return (await call(a.server, '/api/admin/stats', { headers: authed(a) })) as unknown as VisitStats
+}
 export async function adminUsers(a: Account): Promise<AdminUser[]> {
   const d = await call(a.server, '/api/admin/users', { headers: { Authorization: `Bearer ${a.token}` } })
   return d.users as AdminUser[]
@@ -147,6 +151,10 @@ export async function changePassword(a: Account, current: string, next: string) 
 }
 
 /** Whether people can create their own account on this server. Unknown (offline, old server) counts as open: the server decides when they try. */
+/** How many different devices have opened the app: the one number anyone may see. */
+export async function visitorCount(server: string): Promise<number | null> {
+  try { const n = (await call(server, '/api/visitors')).visitors; return typeof n === 'number' ? n : null } catch { return null }
+}
 export async function signupOpen(server: string): Promise<boolean> {
   try { return (await call(server, '/api/health')).signup !== false } catch { return true }
 }

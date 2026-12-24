@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { announceAuth, authenticate, rememberGuest, sessionEnded, signOut, signupOpen, startSession, type Account } from '../lib/account'
+import { announceAuth, authenticate, rememberGuest, sessionEnded, signOut, signupOpen, startSession, visitorCount, type Account } from '../lib/account'
 import { handOver, takeover, type Takeover } from '../lib/device'
 import { syncNow } from '../lib/sync'
 import { Btn, Chips, inputCls } from '../lib/ui'
+import { AccessHelp } from '../lib/access'
+import { inInstagram, track } from '../lib/visits'
 
 type Role = 'client' | 'admin'
 
@@ -28,6 +30,8 @@ export default function Welcome() {
   const [ended] = useState(sessionEnded)
   const [open, setOpen] = useState(true) // can people create their own account on this server?
   useEffect(() => { const t = setTimeout(() => void signupOpen(server).then((v) => { setOpen(v); if (!v) setMode('login') }), 300); return () => clearTimeout(t) }, [server])
+  const [seen, setSeen] = useState<number | null>(null)
+  useEffect(() => { const t = setTimeout(() => void visitorCount(server).then(setSeen), 300); return () => clearTimeout(t) }, [server])
   const m = role === 'admin' ? 'login' : mode // an admin account is made on the Pi, never here
 
   async function go() {
@@ -64,6 +68,7 @@ export default function Welcome() {
       <div className="text-center space-y-1">
         <div className="mx-auto h-16 w-16 rounded-3xl bg-lime-400 text-black text-3xl flex items-center justify-center">🏋️</div>
         <h1 className="text-2xl font-semibold pt-2">Gym &amp; Food Tracker</h1>
+        {seen !== null && seen > 0 && <p className="text-xs text-lime-400/80">{seen.toLocaleString()} {seen === 1 ? 'person has' : 'people have'} opened this app</p>}
         <p className="text-sm text-zinc-500">{role === 'admin' ? 'Admin sign in' : m === 'register' ? 'Create your account' : 'Sign in to your account'}</p>
       </div>
 
@@ -96,6 +101,7 @@ export default function Welcome() {
             ? <input className={inputCls} placeholder="Server, e.g. 192.168.1.13:8787 (empty if this app is served by it)" aria-label="Server address" autoCapitalize="none" value={server} onChange={(e) => setServer(e.target.value)} />
             : <button type="button" className="text-xs text-zinc-500 h-8" onClick={() => setShowServer(true)}>Server address (usually leave empty)</button>}
           {err && <p className="text-xs text-red-400" role="alert">{err}</p>}
+          {err && role === 'client' && <AccessHelp lead="No account yet, or locked out? Accounts are given out personally." />}
           <Btn type="submit" className="w-full" disabled={busy || !user || !pw}>{busy ? 'Please wait…' : m === 'register' ? 'Create account' : role === 'admin' ? 'Sign in as admin' : 'Sign in'}</Btn>
         </form>
         {role === 'admin'
@@ -104,10 +110,12 @@ export default function Welcome() {
           : m === 'register' && <p className="text-[11px] text-zinc-600 text-center">Next you fill in About me, so your coach knows who you are.</p>}
       </div>
 
+      {inInstagram() && <p className="rounded-xl border border-amber-400/40 bg-amber-400/10 p-3 text-xs text-amber-200" role="note">You opened this inside Instagram. Its built-in browser may not keep what you log and can't add the app to your home screen. Use the menu (⋯) and choose <b>Open in browser</b> first.</p>}
       <div className="space-y-2 text-center">
         <div className="flex items-center gap-3 text-xs text-zinc-600"><span className="h-px flex-1 bg-zinc-800" />or<span className="h-px flex-1 bg-zinc-800" /></div>
-        <Btn variant="ghost" className="w-full" onClick={() => { rememberGuest(); nav('/workout') }}>Try the app without an account</Btn>
-        <p className="text-[11px] text-zinc-600">Everything works and is saved on this device. You can sign in later from the Account tab, and what you logged is kept and synced.</p>
+        <Btn variant="ghost" className="w-full" onClick={() => { track('guest'); rememberGuest(); nav('/workout') }}>Try the app without an account</Btn>
+        <p className="text-[11px] text-amber-300/90">Without an account everything is saved only in this browser. It can be lost if you clear your browser data, change phone, or leave the app unopened for a while. An account keeps a copy on the server.</p>
+        <p className="text-[11px] text-zinc-600">You can sign in later from the Account tab, and what you logged is kept and synced.</p>
       </div>
     </div>
   )

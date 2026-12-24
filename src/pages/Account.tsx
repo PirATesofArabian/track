@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { adminAddUser, adminUsers, getShares, isAdminView, leaveGuest, setView, type Account, type AdminUser, type Shares } from '../lib/account'
+import { AccessHelp } from '../lib/access'
+import { adminAddUser, adminUsers, visitStats, type VisitStats, getShares, isAdminView, leaveGuest, setView, type Account, type AdminUser, type Shares } from '../lib/account'
 import { db } from '../lib/db'
 import { useAuth, useCoached } from '../lib/hooks'
 import { lastSynced, signOutSafely, syncNow, useSyncStatus } from '../lib/sync'
@@ -28,8 +29,10 @@ function Guest() {
     <Card className="space-y-3 !p-5 text-center">
       <div className="mx-auto h-14 w-14 rounded-2xl bg-zinc-800 text-2xl flex items-center justify-center">👤</div>
       <h2 className="text-lg font-semibold">You are using the app without an account</h2>
-      <p className="text-xs text-zinc-500">Everything works and is saved on this device only. An account on your server adds sync between devices, a coach, and a copy of your data on the server. What you have logged here is kept when you sign in.</p>
+      <p className="text-xs text-amber-300/90">Your data is saved only in this browser. It can be lost if you clear your browser data, change phone, or leave the app unopened for a while.</p>
+      <p className="text-xs text-zinc-500">An account adds a copy on the server, sync between devices and a coach. What you have logged here is kept when you sign in.</p>
       <Btn className="w-full" onClick={leaveGuest}>Sign in or create an account</Btn>
+      <div className="text-left"><AccessHelp lead="Don't have one?" /></div>
     </Card>
   )
 }
@@ -109,6 +112,32 @@ function Home({ shares, adminView }: { shares: Shares | null; adminView: boolean
   )
 }
 
+/** Who came by, counted without addresses: a random id per device, the time zone, phone or computer, and the ?src= tag on the link. */
+function Visits({ acct }: { acct: Account }) {
+  const [s, setS] = useState<VisitStats | null>(null)
+  const [err, setErr] = useState('')
+  useEffect(() => { visitStats(acct).then(setS).catch((e) => setErr((e as Error).message)) }, [acct])
+  const list = (rows: [string, number][], none: string) => rows.length ? rows.map(([k, n]) => `${k || none} ${n}`).join(' · ') : 'none yet'
+  return (
+    <Card className="space-y-2">
+      <h3 className="font-semibold">Visitors, last {s?.days ?? 30} days</h3>
+      {err && <p className="text-xs text-red-400">{err}</p>}
+      {!s && !err && <p className="text-xs text-zinc-500">Loading…</p>}
+      {s && (
+        <div className="space-y-1.5 text-xs text-zinc-300">
+          <p><b className="text-lg text-lime-400">{s.totals.visit}</b> people opened the app ({s.totals.visitorsEver} ever) · {s.totals.guest} tried it without an account · {s.totals.contact} tapped the Instagram request · {s.totals.installed} on the home screen · {s.totals.instagramBrowser} inside Instagram's browser</p>
+          <p><span className="text-zinc-500">Where (time zone):</span> {list(s.byTimezone, 'unknown')}</p>
+          <p><span className="text-zinc-500">Device:</span> {list(s.byDevice, 'unknown')}</p>
+          <p><span className="text-zinc-500">From link tag (?src=):</span> {list(s.bySource, 'no tag')}</p>
+          <p><span className="text-zinc-500">Language:</span> {list(s.byLanguage, 'unknown')}</p>
+          <p><span className="text-zinc-500">Per day:</span> {s.perDay.length ? s.perDay.slice(-7).map(([d, n]) => `${d.slice(5)} ${n}`).join(' · ') : 'none yet'}</p>
+        </div>
+      )}
+      <p className="text-[11px] text-zinc-600">Counts are by a random id kept on each device, so one person on two devices counts twice, and clearing browser data counts as someone new. No address, name or logged data is stored.</p>
+    </Card>
+  )
+}
+
 function Users({ acct }: { acct: Account }) {
   const [users, setUsers] = useState<AdminUser[] | null>(null)
   const [err, setErr] = useState('')
@@ -129,6 +158,7 @@ function Users({ acct }: { acct: Account }) {
   }
   return (
     <div className="space-y-3">
+      <Visits acct={acct} />
       <Card className="space-y-2">
         <h3 className="font-semibold">Add a user</h3>
         <p className="text-xs text-zinc-500">Give them the username and this temporary password. When they first sign in they are asked to choose their own. This works even though self sign-up is closed.</p>

@@ -22,6 +22,7 @@ PHOTO_DIR (server/data/photos), PHOTO_QUOTA_MB (500 per account), BACKUP_DIR (se
 SIGNUP (1; set 0 to close sign-up; admins can still add users in the app), ADMIN_PRIVATE_ONLY (1; admin accounts cannot sign in or be used through the public Funnel; 0 turns this off), ADMIN_CONTACT (text shown when a name is taken), ADMIN_PASSWORD (first-run admin password).
 """
 import getpass
+import gzip
 import datetime
 import hashlib
 import hmac
@@ -56,7 +57,7 @@ PHOTO_DIR = Path(os.environ.get('PHOTO_DIR', DB_PATH.parent / 'photos'))
 MAX_PHOTO = 10 * 1024 * 1024  # the app saves about 0.3 MB per photo (1440 px JPEG)
 BACKUP_DIR = Path(os.environ.get('BACKUP_DIR', DB_PATH.parent / 'backups'))
 PHOTO_QUOTA = int(os.environ.get('PHOTO_QUOTA_MB', '500')) * 1024 * 1024  # per account
-PENDING_OK = ('/api/health', '/api/me', '/api/password', '/api/logout', '/api/login', '/api/register')
+PENDING_OK = ('/api/visitors', '/api/hit', '/api/health', '/api/me', '/api/password', '/api/logout', '/api/login', '/api/register')
 PHOTO_RE = re.compile(r'^/api/photo/([A-Za-z0-9_-]{1,64})$')
 # What a client who shares with a coach lets that coach read (never photos, notes to self, pain, memories or reports).
 COACH_TABLES = {'workouts', 'foodLog', 'bodyWeight', 'measurements', 'activity', 'water', 'settings', 'profile', 'routines', 'customExercises', 'goals'}
@@ -79,6 +80,8 @@ SESSION_DAYS = 30
 MIN_PASSWORD = 8
 MAX_BODY = 16 * 1024
 MAX_FAILS, FAIL_WINDOW = 5, 15 * 60  # 5 wrong passwords per 15 minutes per address and name
+MAX_HITS = 120  # visit pings an hour per address
+HIT_EVENTS = ('visit', 'guest', 'contact')
 MAX_SIGNUPS, SIGNUP_WINDOW = 10, 3600  # sign-up attempts per hour per address
 SCRYPT = dict(n=2 ** 14, r=8, p=1, dklen=32)
 
@@ -139,6 +142,12 @@ def connect():
         reverted_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS changes_client ON changes(client_id, id);
+      CREATE TABLE IF NOT EXISTS hits (
+        day TEXT NOT NULL, vid TEXT NOT NULL, event TEXT NOT NULL,
+        tz TEXT NOT NULL DEFAULT '', lang TEXT NOT NULL DEFAULT '', device TEXT NOT NULL DEFAULT '', src TEXT NOT NULL DEFAULT '',
+        standalone INTEGER NOT NULL DEFAULT 0, ig INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, vid, event)
+      );
     """)
     cols = {r['name'] for r in db.execute('PRAGMA table_info(users)')}
     if 'is_admin' not in cols:
@@ -297,11 +306,17 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == '/api/health':
             return self._json(200, {'ok': True, 'signup': SIGNUP})  # the sign-in screen hides "Create account" when it is closed
+        if path == '/api/visitors':  # public on purpose: one number, shown on the welcome screen
+            db = connect()
+            try:
+                return self._json(200, {'visitors': db.execute("SELECT COUNT(DISTINCT vid) FROM hits WHERE event = 'visit'").fetchone()[0]})
+            finally:
+                db.close()
         if self._pending(path):
             return
         if path in ('/api/shares', '/api/coaches', '/api/coach/data', '/api/changes'):
             return self._coach_get(path)
-        if path in ('/api/me', '/api/admin/users'):
+        if path in ('/api/me', '/api/admin/users', '/api/admin/stats'):
             db = connect()
             try:
                 u = self._user(db)
@@ -311,6 +326,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, {'username': u['username'], 'isAdmin': bool(u['is_admin']), 'mustChange': bool(u['must_change']), 'id': u['id'], 'createdAt': u['created_at']})
                 if not u['is_admin']:
                     return self._json(403, {'error': 'Admins only.'})
+                if path == '/api/admin/stats':
+                    return self._json(200, visit_stats(db))
                 now = int(time.time())
                 rows = db.execute(
                     'SELECT u.username, u.is_admin, u.is_coach, u.must_change, u.created_at, u.last_login, '
@@ -389,6 +406,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/sync':
             return self._sync()
         self._data = self._body()  # always read, so a refused request cannot leave its body to be parsed as the next one
+        if path == '/api/hit':
+            return self._hit()
         if path == '/api/login':
             return self._login()
         if path == '/api/register':
@@ -465,6 +484,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(201, self._open_session(db, row))
         finally:
             db.close()
+
+    def _hit(self):
+        """An anonymous visit counter. Stores one row per (day, random id, event) and never the address, so nobody can be traced from it."""
+        d = self._data
+        if d is None:
+            return self._json(400, {'error': 'Bad request.'})
+        key = 'hit|%s' % self._peer()
+        if throttled(key, MAX_HITS, 3600):
+            return self._json(429, {'error': 'Slow down.'})
+        record_fail(key)
+        vid, event = str(d.get('vid', '')), str(d.get('event', ''))
+        if not re.fullmatch(r'[A-Za-z0-9-]{8,40}', vid) or event not in HIT_EVENTS:
+            return self._json(400, {'error': 'Bad request.'})
+        def word(k, pat, n):
+            v = str(d.get(k, ''))[:n]
+            return v if re.fullmatch(pat, v) else ''
+        db = connect()
+        try:
+            db.execute('INSERT OR IGNORE INTO hits (day, vid, event, tz, lang, device, src, standalone, ig) VALUES (?,?,?,?,?,?,?,?,?)',
+                       (time.strftime('%Y-%m-%d'), vid, event, word('tz', r'[A-Za-z0-9_/+-]*', 40), word('lang', r'[A-Za-z0-9-]*', 10),
+                        word('device', r'mobile|desktop', 8), word('src', r'[a-z0-9_-]*', 24), 1 if d.get('standalone') else 0, 1 if d.get('ig') else 0))
+            db.commit()
+        finally:
+            db.close()
+        self._json(200, {'ok': True})
 
     def _sync(self):
         """Latest edit wins, per record. The client sends what changed since it last synced and the cursor it has reached."""
@@ -745,13 +789,50 @@ class Handler(BaseHTTPRequestHandler):
             target = STATIC / 'index.html'  # client-side routes (/food, /body, ...)
         if not target.is_file():
             return self._json(404, {'error': 'Not found.'})
-        data = target.read_bytes()
         ctype = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
         immutable = 'assets' in target.relative_to(STATIC).parts
-        cache = 'public, max-age=31536000, immutable' if immutable else 'no-cache'
-        self._headers(200, ctype, len(data), {'Cache-Control': cache})
+        extra = {'Cache-Control': 'public, max-age=31536000, immutable' if immutable else 'no-cache'}
+        if 'gzip' in self.headers.get('Accept-Encoding', '') and (ctype.startswith('text/') or ctype in COMPRESSIBLE):
+            data = gzipped(target)  # the app is ~3.4 MB raw and ~0.8 MB gzipped: a visitor on a phone should not wait for the Pi's upload link
+            extra.update({'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding'})
+        else:
+            data = target.read_bytes()
+        self._headers(200, ctype, len(data), extra)
         if self.command != 'HEAD':
             self.wfile.write(data)
+
+
+COMPRESSIBLE = ('application/javascript', 'text/javascript', 'application/json', 'application/manifest+json', 'image/svg+xml', 'application/xml')
+_gz, _gz_lock = {}, threading.Lock()
+
+
+def gzipped(f):
+    """A file's gzip, made once per version of the file and kept in memory."""
+    st = f.stat()
+    k = (str(f), st.st_mtime_ns, st.st_size)
+    with _gz_lock:
+        hit = _gz.get(k)
+    if hit is None:
+        hit = gzip.compress(f.read_bytes(), 6)
+        with _gz_lock:
+            for old in [o for o in _gz if o[0] == k[0]]:
+                del _gz[old]
+            _gz[k] = hit
+    return hit
+
+
+def visit_stats(db, days=30):
+    """Counts of distinct visitors (random ids), by day and by where they came from. No addresses are stored, so 'where' is the device's time zone."""
+    since = time.strftime('%Y-%m-%d', time.localtime(time.time() - days * 86400))
+    q = lambda sql, *a: [list(r) for r in db.execute(sql, a)]
+    ev = {e: db.execute('SELECT COUNT(DISTINCT vid) FROM hits WHERE event = ? AND day >= ?', (e, since)).fetchone()[0] for e in HIT_EVENTS}
+    ev['visitorsEver'] = db.execute("SELECT COUNT(DISTINCT vid) FROM hits WHERE event = 'visit'").fetchone()[0]
+    ev['installed'] = db.execute("SELECT COUNT(DISTINCT vid) FROM hits WHERE event = 'visit' AND standalone = 1 AND day >= ?", (since,)).fetchone()[0]
+    ev['instagramBrowser'] = db.execute("SELECT COUNT(DISTINCT vid) FROM hits WHERE event = 'visit' AND ig = 1 AND day >= ?", (since,)).fetchone()[0]
+    by = lambda col: q("SELECT %s, COUNT(DISTINCT vid) n FROM hits WHERE event = 'visit' AND day >= ? GROUP BY 1 ORDER BY n DESC LIMIT 8" % col, since)
+    return {'days': days, 'totals': ev,
+            'perDay': q("SELECT day, COUNT(DISTINCT vid) FROM hits WHERE event = 'visit' AND day >= ? GROUP BY day ORDER BY day", since),
+            'byTimezone': by('tz'), 'byDevice': by('device'), 'bySource': by('src'), 'byLanguage': by('lang')}
 
 
 # ───────── the change log: who set which goal or target, and putting it back ─────────

@@ -678,6 +678,41 @@ class T(unittest.TestCase):
         finally:
             server.MAX_PHOTO, server.PHOTO_QUOTA = old
 
+    def test_visit_counter_and_gzip(self):
+        h = lambda **k: {'vid': 'abcd1234efgh', 'event': 'visit', 'tz': 'Asia/Kolkata', 'lang': 'en-IN', 'device': 'mobile', 'src': 'ig_story', **k}
+        self.assertEqual(self.call('POST', '/api/hit', h())[0], 200)
+        self.assertEqual(self.call('POST', '/api/hit', h())[0], 200)  # the same visitor on the same day is one
+        self.call('POST', '/api/hit', h(vid='zzzz9999yyyy', tz='Europe/London', device='desktop', src='', ig=True))
+        self.call('POST', '/api/hit', h(event='guest'))
+        self.call('POST', '/api/hit', h(event='contact'))
+        self.assertEqual(self.call('POST', '/api/hit', h(event='nope'))[0], 400)
+        self.assertEqual(self.call('POST', '/api/hit', h(vid='x'))[0], 400)
+        self.assertEqual(self.call('POST', '/api/hit', h(vid='odd-values-1', tz='<script>', src='A B'))[0], 200)  # odd values are dropped, not stored
+        db = server.connect()
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM hits WHERE tz LIKE '%<%' OR src LIKE '% %'").fetchone()[0], 0)
+        self.assertEqual({r[0] for r in db.execute('SELECT name FROM pragma_table_info("hits")')} & {'ip', 'address'}, set())  # no address is kept
+        db.close()
+        s, d, _ = self.call('GET', '/api/visitors')  # the one public number: no sign-in, nothing else in it
+        self.assertEqual((s, d), (200, {'visitors': 3}))
+        # only an admin reads the numbers
+        self.assertEqual(self.call('GET', '/api/admin/stats')[0], 401)
+        _, u, _ = self.call('POST', '/api/login', {'username': 'yash', 'password': 'correct horse'})
+        self.assertEqual(self.call('GET', '/api/admin/stats', token=u['token'])[0], 403)
+        _, a, _ = self.call('POST', '/api/login', {'username': 'admin', 'password': os.environ['ADMIN_PASSWORD']})
+        s, d, _ = self.call('GET', '/api/admin/stats', token=a['token'])
+        self.assertEqual(s, 200)
+        self.assertEqual((d['totals']['visit'], d['totals']['guest'], d['totals']['contact'], d['totals']['instagramBrowser']), (3, 1, 1, 1))
+        self.assertEqual(dict(map(tuple, d['byTimezone'])), {'Asia/Kolkata': 1, 'Europe/London': 1, '': 1})
+        # the app is sent gzipped to a browser that accepts it, plain to one that does not
+        for enc, expect in (('gzip, br', 'gzip'), ('', None)):
+            c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+            c.request('GET', '/assets/a.js', headers={'Accept-Encoding': enc})
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+            self.assertEqual(r.getheader('Content-Encoding'), expect)
+            self.assertEqual(__import__('gzip').decompress(body) if expect else body, b'x=1')
+
     def test_zz_throttle(self):
         for _ in range(server.MAX_FAILS):
             self.call('POST', '/api/login', {'username': 'yash', 'password': 'bad'})

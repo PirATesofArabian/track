@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type FoodEntry } from '../lib/db'
 import { useSettings } from '../lib/hooks'
@@ -9,6 +9,7 @@ import { mondayOfDate } from '../lib/adaptive'
 import { Btn, Card, Chips, Empty, inputCls } from '../lib/ui'
 import { offerUndo } from '../lib/undo'
 import { prettyDate, round0, shiftDate, todayStr } from '../lib/util'
+import { MEAL_AT, timingPlan, usualTraining } from '../lib/timing'
 
 const MEAL_LABEL: Record<Meal, string> = { breakfast: 'Breakfast', lunch: 'Lunch', snacks: 'Snacks', dinner: 'Dinner' }
 const DIET_KEY = 'overload.diet'
@@ -31,10 +32,26 @@ async function logPortions(ps: Portion[], date: string, meal: Meal, label: strin
   offerUndo(label, async () => { await db.foodLog.bulkDelete(ids as number[]) })
 }
 
+// Foods this person never wants suggested. Kept on this device (like the diet choice), not synced.
+const AVOID_KEY = 'overload.avoid'
+export type Avoid = { eggs: boolean; whey: boolean }
+const avoidListeners = new Set<() => void>()
+export function useAvoid(): [Avoid, (a: Avoid) => void] {
+  const raw = useSyncExternalStore((cb) => { avoidListeners.add(cb); return () => { avoidListeners.delete(cb) } }, () => localStorage.getItem(AVOID_KEY) ?? '{}')
+  const a = useMemo<Avoid>(() => { try { const j = JSON.parse(raw); return { eggs: !!j.eggs, whey: !!j.whey } } catch { return { eggs: false, whey: false } } }, [raw])
+  return [a, (n) => { localStorage.setItem(AVOID_KEY, JSON.stringify(n)); avoidListeners.forEach((f) => f()) }]
+}
+const isEggFood = (f: FoodItem) => f.category === 'egg' || /\beggs?\b|omelette|bhurji/i.test(f.name)
+const isWheyFood = (f: FoodItem) => f.id === 'protein-shake' || /\bwhey\b|protein (powder|shake|scoop)|isolate|casein|yeast protein|superyou/i.test(f.name)
+const withoutAvoided = (map: Map<string, FoodItem>, a: Avoid) => (!a.eggs && !a.whey ? map : new Map([...map].filter(([, f]) => !(a.eggs && isEggFood(f)) && !(a.whey && isWheyFood(f)))))
+
 /** Suggestions for what to eat next, scored against what is left today. */
 export function EatNext({ date }: { date: string }) {
   const s = useSettings()
-  const { map } = useFoodMap()
+  const { map: allFoods } = useFoodMap()
+  const [avoid, setAvoid] = useAvoid()
+  const map = useMemo(() => withoutAvoided(allFoods, avoid), [allFoods, avoid])
+  const [shuffled, setShuffled] = useState<{ n: number; skip: string[]; none: boolean }>({ n: 0, skip: [], none: false })
   const logs = useLiveQuery(() => db.foodLog.toArray(), []) ?? []
   const today = todayStr()
   if (date !== today || !map.size) return null
@@ -46,10 +63,25 @@ export function EatNext({ date }: { date: string }) {
   const eatenNow = new Set(mine.map((e) => e.foodId).filter((x): x is string => !!x))
   const hab = habits(logs, today)
   const fatLeft = s.f - mine.reduce((a, e) => a + e.f, 0)
-  const plan = nextMeal({ remaining: { kcal: rem.kcal, p: rem.proteinG, c: s.c - mine.reduce((a, e) => a + e.c, 0), f: s.f - mine.reduce((a, e) => a + e.f, 0) }, meal, foods: map, habits: hab, logs, today, diet: loadDiet(), dayKcal: s.kcal })
-  if (plan) return <NextMealCard plan={plan} rem={rem} today={today} />
+  const planFor = (m: Meal, n = shuffled.n, skip = shuffled.skip) => nextMeal({ variant: n, skip: new Set(skip), remaining: { kcal: rem.kcal, p: rem.proteinG, c: s.c - mine.reduce((a, e) => a + e.c, 0), f: s.f - mine.reduce((a, e) => a + e.f, 0) }, meal: m, foods: map, habits: hab, logs, today, diet: loadDiet(), dayKcal: s.kcal })
+  let plan = planFor(meal)
+  if (!plan && mine.some((e) => e.meal === MEAL_LABEL[meal])) { // this meal is logged and full: plan the next meal that has not been logged
+    const order: Meal[] = ['breakfast', 'lunch', 'snacks', 'dinner']
+    for (const m of order.slice(order.indexOf(meal) + 1)) { if (mine.some((e) => e.meal === MEAL_LABEL[m])) continue; plan = planFor(m); if (plan) break }
+  }
+  const sig = (p: NonNullable<typeof plan>) => `${p.meal}|${p.items.map((i) => `${i.p.food.id}:${i.p.amount}`).join(',')}`
+  function shuffle() { // the next different version: another usual meal as the start, and not the foods just added
+    if (!plan) return
+    const skip = [...new Set([...shuffled.skip, ...plan.items.filter((i) => i.kind === 'added').map((i) => i.p.food.id)])]
+    for (let n = shuffled.n + 1; n <= shuffled.n + 6; n++) {
+      const alt = planFor(plan.meal, n, skip)
+      if (alt && sig(alt) !== sig(plan)) { setShuffled({ n, skip, none: false }); return }
+    }
+    setShuffled({ n: 0, skip: [], none: true })
+  }
+  if (plan) return <NextMealCard plan={plan} rem={rem} today={today} onShuffle={shuffle} none={shuffled.none} avoid={avoid} setAvoid={(a) => { setAvoid(a); setShuffled({ n: 0, skip: [], none: false }) }} />
   const allowed = withoutRepeats(map, mine, logs, today)
-  const sug = eatNext({ remaining: rem, meal, foods: allowed, habits: hab, setting: prefs.setting, budget: prefs.budget, diet: loadDiet(), eatenNow, eggsLeft: eggRoom(mine), fatLeft })
+  const sug = eatNext({ remaining: rem, meal, foods: allowed, habits: hab, setting: prefs.setting, budget: prefs.budget, diet: loadDiet(), eatenNow, eggsLeft: eggRoom(mine, { logs, today }), fatLeft })
   if (!sug.length && fatLeft < 1 && rem.kcal >= 100) return <Card><p className="text-sm">Fat is already at your goal, so nothing with fat is suggested. You have {round0(rem.kcal)} kcal and {round0(Math.max(0, rem.proteinG))} g protein left.</p></Card>
   if (!sug.length) return null
   const WHY = { protein: 'High protein for what is left', usual: 'You eat this', fits: 'Fits your calories', similar: 'Similar to' }
@@ -75,7 +107,7 @@ function withoutRepeats(map: Map<string, FoodItem>, mine: FoodEntry[], logs: Foo
 }
 const KIND_NOTE = { usual: 'as usual', more: 'more than usual', less: 'less than usual', added: 'add' } as const
 /** A target for the next meal and a version of your usual meal that hits it. */
-function NextMealCard({ plan, rem, today }: { plan: NonNullable<ReturnType<typeof nextMeal>>; rem: { kcal: number; proteinG: number }; today: string }) {
+function NextMealCard({ plan, rem, today, onShuffle, none, avoid, setAvoid }: { plan: NonNullable<ReturnType<typeof nextMeal>>; rem: { kcal: number; proteinG: number }; today: string; onShuffle: () => void; none: boolean; avoid: Avoid; setAvoid: (a: Avoid) => void }) {
   const t = plan.total, tg = plan.target
   const later = plan.later.map((m) => MEAL_LABEL[m].toLowerCase())
   return (
@@ -98,7 +130,47 @@ function NextMealCard({ plan, rem, today }: { plan: NonNullable<ReturnType<typeo
       ))}
       <p className="text-xs text-zinc-500">Together {round0(t.kcal)} kcal · P{round0(t.p)} C{round0(t.c)} F{round0(t.f)}.{plan.skipped.length ? ` Left out because you had it today: ${plan.skipped.join(', ')}.` : ''}</p>
       <Btn className="w-full h-9" onClick={() => logPortions(plan.items.map((i) => i.p), today, plan.meal, `Logged ${MEAL_LABEL[plan.meal].toLowerCase()}`)}>Add all to {MEAL_LABEL[plan.meal]}</Btn>
-      <p className="text-[11px] text-zinc-600">Built from what you logged for this meal in the last 4 weeks, with portions changed and foods you already log added to reach the aim. Eggs stop at 3 whole and 6 whites a day, and oats-type foods are not repeated. My own scoring, not a published rule.</p>
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Change this suggestion">
+        <Btn variant="ghost" className="!h-8 text-xs" onClick={onShuffle}>Shuffle</Btn>
+        <button type="button" aria-pressed={avoid.eggs} onClick={() => setAvoid({ ...avoid, eggs: !avoid.eggs })} className={`h-8 rounded-full px-3 text-xs ${avoid.eggs ? 'bg-lime-400 text-black' : 'bg-zinc-800 text-zinc-300'}`}>No eggs</button>
+        <button type="button" aria-pressed={avoid.whey} onClick={() => setAvoid({ ...avoid, whey: !avoid.whey })} className={`h-8 rounded-full px-3 text-xs ${avoid.whey ? 'bg-lime-400 text-black' : 'bg-zinc-800 text-zinc-300'}`}>No whey or protein powder</button>
+      </div>
+      {none && <p className="text-xs text-zinc-500" role="status">That is every version I can make from the foods you log. Log more foods at this meal and there will be more to shuffle.</p>}
+      <p className="text-[11px] text-zinc-600">Built from what you logged for this meal in the last 4 weeks, with portions changed and foods you already log added to reach the aim. Eggs stop at 3 whole and 6 whites a day, or the most you had in a day over the last 2 weeks if that is less, and oats-type foods are not repeated. My own scoring, not a published rule.</p>
+    </Card>
+  )
+}
+
+const clock = (h: number) => { const m = Math.round((h % 1) * 60), hh = Math.floor(h) % 24; return `${hh % 12 || 12}${m ? `:${String(m).padStart(2, '0')}` : ''} ${hh < 12 ? 'am' : 'pm'}` }
+
+/** On a training day: which meals sit before and after your usual session, and the carbs to put there (moved from the other meals, never added). */
+export function TrainingTiming({ date }: { date: string }) {
+  const s = targetsOn(useSettings(), date)
+  const workouts = useLiveQuery(() => db.workouts.toArray(), [])
+  const routines = useLiveQuery(() => db.routines.toArray(), [])
+  const logs = useLiveQuery(() => db.foodLog.where('date').equals(date).toArray(), [date]) ?? []
+  const today = todayStr()
+  if (date !== today || !workouts || !routines) return null
+  const dow = new Date(`${today}T12:00:00`).getDay()
+  const doneToday = workouts.some((w) => w.date === today && w.finishedAt)
+  const planned = routines[0]?.days.some((d) => d.weekdays.includes(dow)) ?? false
+  if (!doneToday && !planned && !workouts.some((w) => w.date === today)) return null // a rest day
+  const usual = usualTraining(workouts, today)
+  if (!usual) return <Card className="space-y-1"><h3 className="font-semibold">Training and carbs</h3><p className="text-xs text-zinc-500">Start and finish your sessions with the Lift timer for a few days and I will learn when you train, then show which meals to put your carbs in. Sessions typed in afterwards have no real time, so they are not used.</p></Card>
+  const plan = timingPlan({ start: usual.start, minutes: usual.minutes, dayCarbs: s.c, postOnly: doneToday })
+  const eaten = (m: string | null) => (m ? round0(logs.filter((e) => e.meal.toLowerCase() === m).reduce((a, e) => a + e.c, 0)) : 0)
+  const row = (label: string, m: NonNullable<typeof plan.pre>, g: number) => (
+    <p key={label} className="text-sm"><b>{label}: {MEAL_LABEL[m].toLowerCase()}</b> <span className="text-zinc-500">(about {clock(MEAL_AT[m])})</span> · aim about <b>{g} g carbs</b> <span className="text-zinc-500">· {eaten(m)} g logged so far</span></p>
+  )
+  return (
+    <Card className="space-y-2">
+      <div className="flex items-baseline justify-between"><h3 className="font-semibold">Training and carbs</h3><span className="text-xs text-zinc-500">{doneToday ? 'trained today' : `usually ${clock(usual.start)}`}</span></div>
+      <p className="text-xs text-zinc-400">You usually train around {clock(usual.start)} for about {usual.minutes} min (your last {usual.sessions} timed sessions).</p>
+      {plan.pre && plan.preCarbs && row('Before', plan.pre, plan.preCarbs)}
+      {plan.post && plan.postCarbs && row('After', plan.post, plan.postCarbs)}
+      {!plan.pre && !plan.post && <p className="text-xs text-zinc-500">No meal of yours falls within a few hours before or after {clock(usual.start)}, so there is nothing to move. A banana or rice and curd about an hour before would be the small option.</p>}
+      {(plan.pre || plan.post) && <p className="text-xs text-zinc-500">{plan.others.length ? `Your other meals then take about ${plan.otherCarbs} g carbs each, ` : ''}so the day stays at {round0(s.c)} g carbs: this moves carbs around training, it does not add any. Keep the meal before lighter in fat and fibre, with some protein in both.</p>}
+      <p className="text-[11px] text-zinc-600">My own rule of thumb, not from a paper. The daily totals matter much more than timing; this is a small extra. I have not checked the research in this session.</p>
     </Card>
   )
 }
@@ -106,7 +178,9 @@ function NextMealCard({ plan, rem, today }: { plan: NonNullable<ReturnType<typeo
 /** What is left of today's calories and macros, and foods and amounts that would close the gap. */
 export function LeftToday({ date }: { date: string }) {
   const s = targetsOn(useSettings(), date)
-  const { map } = useFoodMap()
+  const { map: allFoods } = useFoodMap()
+  const [avoid] = useAvoid()
+  const map = useMemo(() => withoutAvoided(allFoods, avoid), [allFoods, avoid])
   const logs = useLiveQuery(() => db.foodLog.toArray(), []) ?? []
   const today = todayStr()
   const mine = logs.filter((e) => e.date === date)
@@ -118,7 +192,8 @@ export function LeftToday({ date }: { date: string }) {
     { k: 'Carbs', v: left.c, u: 'g', tol: 15 }, { k: 'Fat', v: left.f, u: 'g', tol: 5 },
   ]
   const short = rows.filter((r) => r.v > r.tol), over = rows.filter((r) => r.v < -r.tol)
-  const plan = date === today && map.size && (left.p > 5 || left.c > 15 || left.f > 5) ? closeGap({ left, foods: withoutRepeats(map, mine, logs, today), habits: habits(logs, today), diet: loadDiet(), eggsLeft: eggRoom(mine) }) : null
+  const dayDone = mine.some((e) => e.meal === 'Dinner') || new Date().getHours() >= 21 // before that, meals are still ahead and the gap is for them, not for one sitting
+  const plan = date === today && dayDone && map.size && (left.p > 5 || left.c > 15 || left.f > 5) ? closeGap({ left, foods: withoutRepeats(map, mine, logs, today), habits: habits(logs, today), diet: loadDiet(), eggsLeft: eggRoom(mine, { logs, today }) }) : null
   const meal = MEAL_NOW(new Date().getHours())
   const sum = plan ? sumN(plan.picks.map((p) => ({ n: totalOf(p) }))) : null
   return (
@@ -133,7 +208,7 @@ export function LeftToday({ date }: { date: string }) {
           </div>
         ))}
       </div>
-      {short.length > 0 && !(plan && plan.picks.length) && <p className="text-xs text-zinc-400">Short by {short.map((r) => (r.u === 'kcal' ? `${round0(r.v)} kcal` : `${round0(r.v)} ${r.u} ${r.k.toLowerCase()}`)).join(', ')}.{plan ? ' No single food from what you eat closes this well; a small snack or a bit more of your usual foods would.' : ''}</p>}
+      {short.length > 0 && !(plan && plan.picks.length) && <p className="text-xs text-zinc-400">Short by {short.map((r) => (r.u === 'kcal' ? `${round0(r.v)} kcal` : `${round0(r.v)} ${r.u} ${r.k.toLowerCase()}`)).join(', ')}.{plan ? ' No single food from what you eat closes this well; a small snack or a bit more of your usual foods would.' : date === today && !dayDone ? ' That is for the rest of the day, over your next meals. See the next-meal suggestion for what to eat next.' : ''}</p>}
       {plan && plan.picks.length > 0 && (
         <div className="space-y-2 border-t border-zinc-800 pt-2">
           <p className="text-xs text-zinc-400">To close the gap{left.kcal < 100 ? ' (this goes past your calories, because protein or carbs are short)' : ''}:</p>
@@ -332,7 +407,7 @@ function DayPlanView() {
   const plan = useMemo(() => {
     const chosen = have.map((id) => map.get(id)).filter((f): f is FoodItem => !!f)
     if (!chosen.length || !use.length || target.kcal < 100) return null
-    return planDay({ foods: chosen, target, meals: use, split: daySplit(logs, today, s.kcal, use), habits: hab, blocked: repeatBlocker({ eatenToday: mine, logs, today }), eggsLeft: eggRoom(mine), diet: loadDiet() })
+    return planDay({ foods: chosen, target, meals: use, split: daySplit(logs, today, s.kcal, use), habits: hab, blocked: repeatBlocker({ eatenToday: mine, logs, today }), eggsLeft: eggRoom(mine, { logs, today }), diet: loadDiet() })
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [have, map, use.join(), logs, s.kcal, s.p, s.c, s.f])
   const t = plan?.total

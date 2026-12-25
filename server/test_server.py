@@ -102,6 +102,12 @@ class T(unittest.TestCase):
         self.assertEqual(s, 409)
         self.assertEqual(self.call('POST', '/api/register', {'username': 'new1', 'password': 'short'})[0], 400)
         self.assertEqual(self.call('POST', '/api/register', {'username': 'bad name!', 'password': 'longenough1'})[0], 400)
+        for bad in ('a@b', '@x.com', 'a@@b.com', 'a b@c.com', 'plus+sign', 'x' * 65, ''):
+            self.assertIsNone(server.clean_name(bad), bad)
+        self.assertEqual(server.clean_name('x' * 64), 'x' * 64)
+        s, d, _ = self.call('POST', '/api/register', {'username': ' Mail.Me+gym@Example.COM ', 'password': 'longenough1'})  # an email address is a username, in lower case
+        self.assertEqual((s, d['username']), (201, 'mail.me+gym@example.com'))
+        self.assertEqual(self.call('POST', '/api/login', {'username': 'MAIL.ME+gym@example.com', 'password': 'longenough1'})[0], 200)
         # the original password still works: a taken name never overwrites the account
         self.assertEqual(self.call('POST', '/api/login', {'username': 'yash', 'password': 'correct horse'})[0], 200)
 
@@ -712,6 +718,60 @@ class T(unittest.TestCase):
             c.close()
             self.assertEqual(r.getheader('Content-Encoding'), expect)
             self.assertEqual(__import__('gzip').decompress(body) if expect else body, b'x=1')
+
+    def test_last_seen(self):
+        _, u, _ = self.call('POST', '/api/login', {'username': 'yash', 'password': 'correct horse'})  # signing in alone is not "seen"
+        def seen():
+            c = server.connect(); r = c.execute("SELECT last_seen FROM users WHERE username = 'yash'").fetchone()[0]; c.close(); return r
+        before = seen()
+        self.call('GET', '/api/me', token=u['token'])  # any signed-in request counts
+        first = seen()
+        self.assertIsNotNone(first)
+        c = server.connect(); c.execute("UPDATE users SET last_seen = ? WHERE username = 'yash'", (int(time.time()) - 3600,)); c.commit(); c.close()
+        self.call('GET', '/api/me', token=u['token'])
+        self.assertGreater(seen(), int(time.time()) - 60)  # an hour old: refreshed
+        stamp = seen()
+        self.call('GET', '/api/me', token=u['token'])
+        self.assertEqual(seen(), stamp)  # fresh: no write on every request
+        _, a, _ = self.call('POST', '/api/login', {'username': 'admin', 'password': os.environ['ADMIN_PASSWORD']})
+        users = {x['username']: x for x in self.call('GET', '/api/admin/users', token=a['token'])[1]['users']}
+        self.assertEqual(users['yash']['lastSeen'], stamp)
+        self.assertIn('lastLogged', users['yash'])  # the newest record they saved (None if they have saved nothing), in seconds
+        self.assertTrue(users['yash']['lastLogged'] is None or users['yash']['lastLogged'] < 10 ** 11)
+
+    def test_admin_emails_the_login(self):
+        _, a, _ = self.call('POST', '/api/login', {'username': 'admin', 'password': os.environ['ADMIN_PASSWORD']})
+        tok = a['token']
+        add = lambda body: self.call('POST', '/api/admin/users', body, tok)
+        self.assertFalse(self.call('GET', '/api/admin/users', token=tok)[1]['mail'])  # not set up: the option is not offered
+        self.assertEqual(add({'username': 'm1@example.com', 'email': True})[0], 400)
+        sent, old = [], (server.SMTP_USER, server.SMTP_PASSWORD, server.send_mail, server.APP_URL)
+        server.SMTP_USER, server.SMTP_PASSWORD, server.APP_URL = 'me@example.com', 'x', 'https://app.example/'
+        server.send_mail = lambda to, subject, body: sent.append((to, subject, body))
+        try:
+            self.assertTrue(self.call('GET', '/api/admin/users', token=tok)[1]['mail'])
+            s, d, _ = add({'username': 'M1@Example.com', 'email': True})  # no password given: one is made
+            self.assertEqual((s, d['emailed'], d['username']), (201, True, 'm1@example.com'))
+            self.assertGreaterEqual(len(d['password']), server.MIN_PASSWORD)
+            self.assertEqual(sent[0][0], 'm1@example.com')
+            for part in (d['password'], 'm1@example.com', 'https://app.example/'):
+                self.assertIn(part, sent[0][2])
+            _, u, _ = self.call('POST', '/api/login', {'username': 'm1@example.com', 'password': d['password']})
+            self.assertTrue(u['mustChange'])  # still has to choose their own
+            self.assertEqual(add({'username': 'plainname', 'email': True})[0], 400)  # nowhere to send it
+            # the email fails: the account exists and the admin is given the password
+            def boom(*_): raise OSError('smtp down')
+            server.send_mail = boom
+            s, d, _ = add({'username': 'm2@example.com', 'email': True})
+            self.assertEqual((s, d['emailed']), (201, False))
+            self.assertIn('smtp down', d['emailError'])
+            self.assertEqual(self.call('POST', '/api/login', {'username': 'm2@example.com', 'password': d['password']})[0], 200)
+            # without the box ticked nothing is sent and the password is not echoed back
+            sent.clear(); server.send_mail = lambda *x: sent.append(x)
+            s, d, _ = add({'username': 'm3@example.com', 'password': 'temp-pass-3'})
+            self.assertEqual((s, d, sent), (201, {'ok': True, 'username': 'm3@example.com'}, []))
+        finally:
+            server.SMTP_USER, server.SMTP_PASSWORD, server.send_mail, server.APP_URL = old
 
     def test_zz_throttle(self):
         for _ in range(server.MAX_FAILS):

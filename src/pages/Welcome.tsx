@@ -92,7 +92,7 @@ export default function Welcome() {
         {role === 'client' && open && <Chips value={mode} onChange={(v: 'login' | 'register') => { setMode(v); setErr('') }} options={[{ v: 'login', label: 'Sign in' }, { v: 'register', label: 'Create account' }]} />}
         {ended && !err && <p className="text-xs text-amber-300">Your session ended. Sign in again.</p>}
         <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (user && pw && !busy) void go() }}>
-          <input className={inputCls} placeholder="Username" aria-label="Username" autoCapitalize="none" autoCorrect="off" autoComplete="username" value={user} onChange={(e) => setUser(e.target.value)} />
+          <input className={inputCls} placeholder="Username or email" aria-label="Username or email" autoCapitalize="none" autoCorrect="off" autoComplete="username" value={user} onChange={(e) => setUser(e.target.value)} />
           <div className="relative">
             <input className={`${inputCls} pr-16`} type={show ? 'text' : 'password'} placeholder={m === 'register' ? 'Password (8+ characters)' : 'Password'} aria-label="Password" autoComplete={m === 'register' ? 'new-password' : 'current-password'} value={pw} onChange={(e) => setPw(e.target.value)} />
             <button type="button" className="absolute right-1 top-1 h-9 px-3 text-xs text-zinc-400" onClick={() => setShow(!show)}>{show ? 'Hide' : 'Show'}</button>

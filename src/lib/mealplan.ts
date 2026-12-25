@@ -344,6 +344,7 @@ export type Gap = { kcal: number; p: number; c: number; f: number }
 /** True when `amt` of an egg food would go past what is left of today's egg limit. */
 const overEggs = (f: FoodItem, amt: number, unit: Unit, left?: Record<string, number>) =>
   !!left && f.id in left && (unit === 'g' ? amt / (f.id === 'egg-white' ? 33 : 50) : amt) > left[f.id] + 1e-9
+const MAX_PICK_PROTEIN = 40 // grams of protein one suggested food may add (my choice, not sourced)
 const GAP_W = { p: 6, c: 4, f: 5 } // how much covering a gram of each macro is worth in the score; protein counts most
 const gapGrid = (f: FoodItem) => { const s = step(f), out: number[] = []; for (let a = s.min; a <= s.max + 1e-9; a += s.step) out.push(Math.round(a * 100) / 100); return out }
 
@@ -376,6 +377,7 @@ export function closeGap(o: { left: Gap; foods: Map<string, FoodItem>; habits: M
         if (!e) continue
         const pair = milkFor(food, foods, hab), en = pair ? add(e.n, pair.n) : e.n
         if (en.kcal < 30 || en.f > Math.max(0, after.f) + 1e-6) continue // never past the day's fat
+        if (en.p > MAX_PICK_PROTEIN) continue // nobody eats 100 g of protein from one food at one sitting
         const eat = { p: Math.min(en.p, need.p), c: Math.min(en.c, need.c), f: Math.min(en.f, need.f) }
         const covered = GAP_W.p * eat.p + GAP_W.c * eat.c + GAP_W.f * eat.f
         const waste = Math.max(0, en.kcal - (4 * eat.p + 4 * eat.c + 9 * eat.f))
@@ -403,8 +405,24 @@ const onceWords = (name: string) => [...words(name)].filter((w) => ONCE_WORDS.ha
 const mealOf = (e: FoodEntry) => e.meal.toLowerCase() as Meal
 /** Whole eggs and egg whites to stop at in a day (3 whole, 6 whites). Suggestions only use what is left of these. Dishes made with eggs (bhurji, omelette) are not counted. */
 export const EGG_DAY: Record<string, number> = { 'boiled-egg': 3, 'egg-white': 6 }
-export function eggRoom(eatenToday: FoodEntry[]): Record<string, number> {
-  const out = { ...EGG_DAY }
+const eggUnitsOf = (e: FoodEntry) => (e.unit === 'g' ? e.qty / (e.foodId === 'egg-white' ? 33 : 50) : e.qty)
+/**
+ * The most eggs to suggest in a day. The hard limit is 3 whole and 6 whites, and with 3 or more logged days in the last 14 it is also
+ * no more than the most you actually had in one of those days (none if you had none), so nobody is told to eat more eggs than they do.
+ */
+export function eggCaps(logs: FoodEntry[], today: string): Record<string, number> {
+  const from = shiftDate(today, -14), days = new Set<string>(), most: Record<string, Map<string, number>> = { 'boiled-egg': new Map(), 'egg-white': new Map() }
+  for (const e of logs) {
+    if (e.date < from || e.date >= today) continue
+    days.add(e.date)
+    const m = e.foodId ? most[e.foodId] : undefined
+    if (m) m.set(e.date, (m.get(e.date) ?? 0) + eggUnitsOf(e))
+  }
+  if (days.size < 3) return { ...EGG_DAY }
+  return Object.fromEntries(Object.entries(EGG_DAY).map(([id, cap]) => [id, Math.min(cap, Math.max(0, Math.ceil(Math.max(0, ...most[id].values()) - 1e-6)))]))
+}
+export function eggRoom(eatenToday: FoodEntry[], history?: { logs: FoodEntry[]; today: string }): Record<string, number> {
+  const out = history ? eggCaps(history.logs, history.today) : { ...EGG_DAY }
   for (const e of eatenToday) if (e.foodId && e.foodId in out) out[e.foodId] -= e.unit === 'g' ? e.qty / (e.foodId === 'egg-white' ? 33 : 50) : e.qty
   for (const k of Object.keys(out)) out[k] = Math.max(0, Math.floor(out[k] + 1e-6))
   return out
@@ -425,7 +443,7 @@ export function repeatBlocker(o: { eatenToday: FoodEntry[]; logs: FoodEntry[]; t
   const twice = new Map<string, number>()
   for (const [k, m] of seen) if (m.size >= 2) { const id = k.slice(11); twice.set(id, (twice.get(id) ?? 0) + 1) }
   const ids = new Set(o.eatenToday.map((e) => e.foodId).filter((x): x is string => !!x)), ws = new Set(o.eatenToday.flatMap((e) => onceWords(e.name)))
-  const room = eggRoom(o.eatenToday)
+  const room = eggRoom(o.eatenToday, { logs: o.logs, today: o.today })
   return (f) => {
     if (f.id in room && room[f.id] < 1) return true
     if ((twice.get(f.id) ?? 0) >= 2 || REPEATABLE.has(f.category ?? '')) return false
@@ -463,6 +481,10 @@ const ADDONS = ['boiled-egg', 'egg-white', 'chicken-breast', 'paneer', 'greek-yo
 
 export function nextMeal(o: {
   remaining: Gap; meal: Meal; foods: Map<string, FoodItem>; habits: Map<string, Habit>; logs: FoodEntry[]; today: string; diet: Diet; dayKcal: number
+  /** Shuffle: 0 starts from the usual meal closest to the aim, 1 from the next different one, and so on. */
+  variant?: number
+  /** Foods not to add (the ones a shuffle has already offered). */
+  skip?: Set<string>
 }): NextMeal | null {
   const { remaining: rem, meal, foods } = o
   if (rem.kcal < 100) return null
@@ -470,15 +492,16 @@ export function nextMeal(o: {
   const here = todays.filter((e) => mealOf(e) === meal)
   const topUp = here.length > 0 // this meal is already logged: fill the gap with small things, do not rebuild the meal
   const blocked = repeatBlocker({ eatenToday: todays, logs: o.logs, today: o.today })
-  const room = eggRoom(todays)
+  const room = eggRoom(todays, { logs: o.logs, today: o.today })
   const capEgg = (f: FoodItem, qty: number, unit: Unit) => {
     if (!(f.id in room)) return qty
     return Math.min(qty, unit === 'g' ? room[f.id] * (f.id === 'egg-white' ? 33 : 50) : room[f.id])
   }
   const eatenHere = here.reduce((a, e) => a + e.kcal, 0)
   const sh = mealShare(o.logs, o.today, meal, o.dayKcal, eatenHere)
+  if (topUp && eatenHere >= 0.85 * sh.usual) return null // this meal is already about its usual size: no top-up (the 15% floor on a meal's share would otherwise add some)
   const raw = rem.kcal * sh.frac
-  const room1 = Math.max(0, 1.5 * sh.usual - eatenHere) // never plan a meal far bigger than you normally eat
+  const room1 = Math.max(0, (topUp ? 1 : 1.5) * sh.usual - eatenHere) // never plan a meal far bigger than you normally eat; a meal already started is topped up to its usual size, no more
   const k = sh.frac * Math.min(1, room1 / Math.max(1, raw))
   const target: Gap = { kcal: rem.kcal * k, p: Math.max(0, rem.p) * k, c: Math.max(0, rem.c) * k, f: Math.max(0, rem.f) * k }
   if (target.kcal < 80) return null
@@ -487,7 +510,8 @@ export function nextMeal(o: {
   //    A meal that is already logged starts empty and is only topped up.
   const byDay = new Map<string, FoodEntry[]>(), from = shiftDate(o.today, -28)
   for (const e of o.logs) if (mealOf(e) === meal && e.date < o.today && e.date >= from) byDay.set(e.date, [...(byDay.get(e.date) ?? []), e])
-  let base: { date: string; ps: Portion[]; skipped: string[] } | null = null, bestDist = Infinity
+  let base: { date: string; ps: Portion[]; skipped: string[] } | null = null
+  const cands: { date: string; ps: Portion[]; skipped: string[]; dist: number }[] = []
   if (!topUp) for (const [date, es] of [...byDay].sort((a, b) => b[0].localeCompare(a[0])).slice(0, 6)) {
     const ps: Portion[] = [], skipped: string[] = []
     for (const e of es) {
@@ -498,9 +522,12 @@ export function nextMeal(o: {
       const p = q > 0 ? portion(food, q, unit) : null
       if (p) ps.push(p)
     }
-    const dist = Math.abs(sumN(ps).kcal - target.kcal)
-    if (ps.length && dist < bestDist) { bestDist = dist; base = { date, ps, skipped } }
+    if (ps.length) cands.push({ date, ps, skipped, dist: Math.abs(sumN(ps).kcal - target.kcal) })
   }
+  // the usual meals nearest the aim first (newest first on a tie), each different set of foods once; a shuffle moves down this list
+  const distinct = new Map<string, (typeof cands)[number]>()
+  for (const c of [...cands].sort((a, b) => a.dist - b.dist)) { const sig = c.ps.map((p) => p.food.id).sort().join('|'); if (!distinct.has(sig)) distinct.set(sig, c) }
+  if (distinct.size) base = [...distinct.values()][(o.variant ?? 0) % distinct.size]
   let start: Portion[] = []
   if (base) start = base.ps
   else if (!topUp) { // no usable history for this meal: begin with the usual suggestions
@@ -521,7 +548,7 @@ export function nextMeal(o: {
   const mine = [...o.habits].filter(([id]) => foods.has(id))
   const maxRank = Math.max(0, ...mine.map(([id]) => rank(foods.get(id)!)), o.diet === 'nonveg' || !o.diet ? 2 : o.diet === 'egg' ? 1 : 0)
   const MEATS = new Set(['chicken', 'fish', 'meat']) // not added to breakfast or a snack either
-  const usable = (f: FoodItem | undefined): f is FoodItem => !!f && !blocked(f) && rank(f) <= maxRank && (o.diet !== 'jain' || !!f.jain) &&
+  const usable = (f: FoodItem | undefined): f is FoodItem => !!f && !blocked(f) && !o.skip?.has(f.id) && rank(f) <= maxRank && (o.diet !== 'jain' || !!f.jain) &&
     !(topUp && MAIN_DISH.has(f.category ?? '')) && !((meal === 'breakfast' || meal === 'snacks') && MEATS.has(f.category ?? ''))
   // Only foods you have logged: a food you never eat may not be something you can get. With almost no history, the common protein foods.
   const ids = new Set(mine.length >= 3 ? [...mine].filter(([, h]) => h.days >= 2).map(([id]) => id).concat(ADDONS.filter((id) => o.habits.has(id))) : ADDONS)
@@ -580,6 +607,7 @@ export function nextMeal(o: {
 // ── plan a day from the foods you have (built here, not ported): which food, at which meal, how much ──
 export const MEAL_TIME: Record<Meal, string> = { breakfast: '8:00 am', lunch: '1:00 pm', snacks: '5:00 pm', dinner: '8:30 pm' }
 const MEAT_CATS = new Set(['chicken', 'fish', 'meat'])
+const softDairy = (f: FoodItem) => f.category === 'dairy' && !/paneer|cheese|ghee|butter|cream/i.test(f.name) // milk, curd, yogurt
 /** Share of the day's calories each of `meals` should hold: your own split over 28 days if you have one, else 25/35/10/30. Adds up to 1. */
 export function daySplit(logs: FoodEntry[], today: string, dayKcal: number, meals: Meal[]): Record<Meal, number> {
   let left = 1
@@ -649,6 +677,9 @@ export function planDay(o: {
         if (fat - was.f + now.f > fatCap + 1e-6 && now.f > was.f) return // fat is a hard limit
         if (cell.f.id in o.eggsLeft && p && eggUnits(p) + cells.reduce((n, x, xi) => n + (xi !== i && x.f.id === cell.f.id ? eggUnits(x.lv[k[xi]]) : 0), 0) > o.eggsLeft[cell.f.id] + 1e-9) return // eggs: a day limit, not per meal
         if (j > 0 && k[i] === 0 && (cnt[cell.m] >= 5 || (cell.group && cells.some((x, xi) => xi !== i && x.group === cell.group && k[xi] > 0)))) return
+        // curd and milk (or Greek yogurt) in one meal is not a meal: one soft dairy food per meal, except the milk that goes with Yogabar-type oats
+        if (j > 0 && k[i] === 0 && softDairy(cell.f) && cells.some((x, xi) => xi !== i && x.m === cell.m && k[xi] > 0 && softDairy(x.f)) &&
+          !(/^milk\b/i.test(cell.f.name) && cells.some((x, xi) => x.m === cell.m && k[xi] > 0 && needsMilk(x.f)))) return
         const t2 = tot.slice(), c2 = cnt.slice()
         t2[cell.m] = { kcal: tot[cell.m].kcal - was.kcal + now.kcal, p: tot[cell.m].p - was.p + now.p, c: tot[cell.m].c - was.c + now.c, f: tot[cell.m].f - was.f + now.f, fib: tot[cell.m].fib - was.fib + now.fib }
         c2[cell.m] += (j > 0 ? 1 : 0) - (k[i] > 0 ? 1 : 0)

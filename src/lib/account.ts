@@ -108,14 +108,14 @@ export function startSession(a: Account) {
   localStorage.removeItem(GUEST_KEY); localStorage.removeItem(ENDED_KEY)
 }
 
-export type AdminUser = { username: string; isAdmin: boolean; isCoach: boolean; mustChange: boolean; createdAt: number; lastLogin: number | null; sessions: number }
+export type AdminUser = { username: string; isAdmin: boolean; isCoach: boolean; mustChange: boolean; createdAt: number; lastLogin: number | null; lastSeen: number | null; lastLogged: number | null; sessions: number }
 export type VisitStats = { days: number; totals: Record<string, number>; perDay: [string, number][]; byTimezone: [string, number][]; byDevice: [string, number][]; bySource: [string, number][]; byLanguage: [string, number][] }
 export async function visitStats(a: Account): Promise<VisitStats> {
   return (await call(a.server, '/api/admin/stats', { headers: authed(a) })) as unknown as VisitStats
 }
-export async function adminUsers(a: Account): Promise<AdminUser[]> {
+export async function adminUsers(a: Account): Promise<{ users: AdminUser[]; mail: boolean }> {
   const d = await call(a.server, '/api/admin/users', { headers: { Authorization: `Bearer ${a.token}` } })
-  return d.users as AdminUser[]
+  return { users: d.users as AdminUser[], mail: d.mail === true }
 }
 
 /** The stored admin and must-change flags are copied at sign-in, so they go stale when the server changes them (makeadmin, forcechange). Re-read them; a failed call (offline, signed out) changes nothing. */
@@ -141,7 +141,8 @@ export function setView(view: 'client' | 'admin') {
 }
 
 /** An admin creates an account with a temporary password; the person must choose their own when they first sign in. Works with sign-up closed. */
-export const adminAddUser = (a: Account, username: string, password: string) => apiPost(a, '/api/admin/users', { username, password })
+export type AddedUser = { ok: boolean; username: string; password?: string; emailed?: boolean; emailError?: string }
+export const adminAddUser = (a: Account, username: string, password: string, email = false) => apiPost(a, '/api/admin/users', { username, password, email }) as unknown as Promise<AddedUser>
 
 /** Change your own password (needs the current one). Your other devices are signed out. Clears the "choose your own" requirement. */
 export async function changePassword(a: Account, current: string, next: string) {

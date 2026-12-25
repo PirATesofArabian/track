@@ -7,7 +7,7 @@ import { customToItem, defaultAmountFor, formatAmount, gramsPerUnit, loadFoods, 
 import { Bar, Btn, Card, Chips, Empty, Sheet, inputCls } from '../lib/ui'
 import { mealSuggestions, quickFoods } from '../lib/foodinsights'
 import { FoodInsights } from './FoodInsights'
-import { EatNext, LeftToday, MealPlanView } from './MealPlan'
+import { EatNext, LeftToday, MealPlanView, TrainingTiming } from './MealPlan'
 import { deleteWithUndo } from '../lib/undo'
 import { prettyDate, round0, round1, shiftDate, todayStr } from '../lib/util'
 
@@ -70,6 +70,7 @@ export default function FoodPage() {
       </Card>
 
       <LeftToday date={date} />
+      <TrainingTiming date={date} />
       <EatNext date={date} />
       {MEALS.map((meal) => {
         const items = entries.filter((e) => e.meal === meal)

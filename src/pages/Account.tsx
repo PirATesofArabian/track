@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { AccessHelp } from '../lib/access'
-import { adminAddUser, adminUsers, visitStats, type VisitStats, getShares, isAdminView, leaveGuest, setView, type Account, type AdminUser, type Shares } from '../lib/account'
+import { adminAddUser, adminUsers, visitStats, type AddedUser, type VisitStats, getShares, isAdminView, leaveGuest, setView, type Account, type AdminUser, type Shares } from '../lib/account'
 import { db } from '../lib/db'
 import { useAuth, useCoached } from '../lib/hooks'
 import { lastSynced, signOutSafely, syncNow, useSyncStatus } from '../lib/sync'
@@ -144,17 +144,26 @@ function Users({ acct }: { acct: Account }) {
   const [name, setName] = useState('')
   const [pw, setPw] = useState('')
   const [busy, setBusy] = useState(false)
-  const [made, setMade] = useState('')
+  const [done, setDone] = useState<AddedUser | null>(null)
+  const [mail, setMail] = useState(false) // is email set up on the server?
+  const [sendMail, setSendMail] = useState(true)
   const [formErr, setFormErr] = useState('')
-  const load = useCallback(async () => { try { setUsers(await adminUsers(acct)); setErr('') } catch (e) { setErr((e as Error).message) } }, [acct])
+  const load = useCallback(async () => { try { const r = await adminUsers(acct); setUsers(r.users); setMail(r.mail); setErr('') } catch (e) { setErr((e as Error).message) } }, [acct])
   useEffect(() => { void load() }, [load])
+  const ago = (s: number | null) => { // "5 min ago", "3 days ago": how long since their app last talked to the server
+    if (!s) return 'never'
+    const m = Math.max(0, Math.round((Date.now() / 1000 - s) / 60))
+    return m < 2 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`
+  }
   const day = (s: number | null) => (s ? new Date(s * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : 'never')
   const clean = name.trim().toLowerCase()
-  const nameBad = clean && !/^[a-z0-9._-]{1,32}$/.test(clean) ? 'Username: 1 to 32 letters, digits, dot, dash or underscore.' : users?.some((u) => u.username === clean) ? `${clean} already exists.` : ''
+  const validName = clean.length <= 64 && (/^[a-z0-9._-]+$/.test(clean) || /^[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(clean)) // a plain name, or an email address
+  const nameBad = clean && !validName ? 'Username: an email address, or 1 to 64 letters, digits, dot, dash or underscore.' : users?.some((u) => u.username === clean) ? `${clean} already exists.` : ''
+  const emailing = mail && sendMail && validName && clean.includes('@') // the login is emailed, and the password may be left empty
   const pwBad = pw && pw.length < 8 ? 'Use at least 8 characters.' : ''
   async function add() {
-    setBusy(true); setFormErr(''); setMade('')
-    try { await adminAddUser(acct, clean, pw); setMade(clean); setName(''); setPw(''); await load() } catch (e) { setFormErr((e as Error).message) } finally { setBusy(false) }
+    setBusy(true); setFormErr(''); setDone(null)
+    try { setDone(await adminAddUser(acct, clean, pw, emailing)); setName(''); setPw(''); await load() } catch (e) { setFormErr((e as Error).message) } finally { setBusy(false) }
   }
   return (
     <div className="space-y-3">
@@ -162,13 +171,16 @@ function Users({ acct }: { acct: Account }) {
       <Card className="space-y-2">
         <h3 className="font-semibold">Add a user</h3>
         <p className="text-xs text-zinc-500">Give them the username and this temporary password. When they first sign in they are asked to choose their own. This works even though self sign-up is closed.</p>
-        <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (clean && pw && !nameBad && !pwBad && !busy) void add() }}>
-          <input className={inputCls} placeholder="Username" aria-label="New username" autoCapitalize="none" autoCorrect="off" value={name} onChange={(e) => { setName(e.target.value); setMade('') }} />
-          <input className={inputCls} placeholder="Temporary password (8+ characters)" aria-label="Temporary password" autoCapitalize="none" autoCorrect="off" value={pw} onChange={(e) => { setPw(e.target.value); setMade('') }} />
+        <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (clean && (pw || emailing) && !nameBad && !pwBad && !busy) void add() }}>
+          <input className={inputCls} placeholder="Username or email" aria-label="New username" autoCapitalize="none" autoCorrect="off" value={name} onChange={(e) => { setName(e.target.value); setDone(null) }} />
+          <input className={inputCls} placeholder={emailing ? 'Temporary password (empty: make one)' : 'Temporary password (8+ characters)'} aria-label="Temporary password" autoCapitalize="none" autoCorrect="off" value={pw} onChange={(e) => { setPw(e.target.value); setDone(null) }} />
+          {mail && validName && clean.includes('@') && <label className="flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" checked={sendMail} onChange={(e) => setSendMail(e.target.checked)} />Email them their login</label>}
           {(nameBad || pwBad) && <p className="text-xs text-amber-300">{nameBad || pwBad}</p>}
           {formErr && <p className="text-xs text-red-400" role="alert">{formErr}</p>}
-          {made && <p className="text-xs text-lime-400" role="status">Created {made}. Send them the username and the temporary password; the app asks them to choose their own at first sign-in.</p>}
-          <Btn type="submit" className="w-full" disabled={busy || !clean || !pw || !!nameBad || !!pwBad}>{busy ? 'Please wait…' : 'Create user'}</Btn>
+          {done && (done.emailed
+            ? <p className="text-xs text-lime-400" role="status">Created {done.username} and emailed them the login. They choose their own password at first sign-in.</p>
+            : <p className="text-xs text-lime-400" role="status">Created {done.username}.{done.emailError ? <span className="text-amber-300"> The email could not be sent ({done.emailError}).</span> : ''} Send them the username{done.password ? <> and this temporary password: <b className="select-all">{done.password}</b></> : ' and the temporary password'}; the app asks them to choose their own at first sign-in.</p>)}
+          <Btn type="submit" className="w-full" disabled={busy || !clean || (!pw && !emailing) || !!nameBad || !!pwBad}>{busy ? 'Please wait…' : 'Create user'}</Btn>
         </form>
       </Card>
       <Card className="space-y-2">
@@ -180,7 +192,7 @@ function Users({ acct }: { acct: Account }) {
             {users.map((u) => (
               <div key={u.username} className="px-3 py-2 flex justify-between gap-3">
                 <span>{u.username}{u.isAdmin ? <span className="text-xs text-lime-400"> admin</span> : ''}{u.isCoach ? <span className="text-xs text-sky-300"> coach</span> : ''}{u.mustChange ? <span className="text-xs text-amber-300"> temp password</span> : ''}</span>
-                <span className="text-xs text-zinc-500 text-right">joined {day(u.createdAt)} · last in {day(u.lastLogin)} · {u.sessions} signed in</span>
+                <span className="text-xs text-zinc-500 text-right">joined {day(u.createdAt)} · signed in {day(u.lastLogin)} · last seen {ago(u.lastSeen)} · last logged {ago(u.lastLogged)} · {u.sessions} signed in</span>
               </div>
             ))}
           </div>

@@ -47,4 +47,10 @@ const b = run(MINE, eaten, ['lunch', 'snacks', 'dinner']); assert.ok(!b.meals.so
 console.log('C) no chicken today, whey instead'); run(['custom-901', 'milk-toned', 'banana', 'boiled-egg', 'egg-white', 'custom-903', 'rice', 'roti', 'mix-veg', 'curd'])
 console.log('D) very few foods'); run(['rice', 'chicken-plain'])
 console.log('E) fat limit very low'); const lowF = { ...goal }; goal.f = 30; run(MINE); goal.f = lowF.f
+console.log('F) snacks from curd + milk + egg: never curd and milk together')
+const softDairy = (id: string) => ['curd', 'milk-toned', 'greek-yogurt'].includes(id)
+for (const [ids, meals] of [[['curd', 'milk-toned', 'boiled-egg'], ['snacks']], [['curd', 'milk-toned', 'greek-yogurt', 'banana', 'boiled-egg'], MEALS], [MINE, MEALS]] as [string[], Meal[]][]) {
+  const pl = run(ids, [], meals)
+  for (const m of pl.meals) assert.ok(m.items.filter((p) => softDairy(p.food.id)).length <= 1 || m.items.some((p) => p.food.id === 'custom-901'), `${m.meal}: curd and milk together: ${m.items.map((p) => p.food.name).join(' + ')}`)
+}
 console.log('ok')

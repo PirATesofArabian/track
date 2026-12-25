@@ -32,10 +32,13 @@ import os
 import re
 import secrets
 import shutil
+import smtplib
+import ssl
 import sqlite3
 import sys
 import threading
 import time
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -49,6 +52,10 @@ CORS_ORIGIN = os.environ.get('CORS_ORIGIN', '')
 SIGNUP = os.environ.get('SIGNUP', '1') != '0'
 ADMIN_PRIVATE_ONLY = os.environ.get('ADMIN_PRIVATE_ONLY', '1') != '0'  # admin accounts cannot be used through the public Tailscale Funnel
 ADMIN_CONTACT = os.environ.get('ADMIN_CONTACT', 'the admin of this server')
+SMTP_HOST, SMTP_PORT = os.environ.get('SMTP_HOST', 'smtp.gmail.com'), int(os.environ.get('SMTP_PORT', '465'))
+SMTP_USER, SMTP_PASSWORD = os.environ.get('SMTP_USER', ''), os.environ.get('SMTP_PASSWORD', '')
+MAIL_FROM = os.environ.get('MAIL_FROM', SMTP_USER)
+APP_URL = os.environ.get('APP_URL', '')  # the address people open the app at, put in the welcome email
 
 # Tables the app syncs (src/lib/sync.ts). A photo's record (date, pose) syncs like the rest; its image is a file, see /api/photo.
 SYNC_TABLES = {'customExercises', 'routines', 'customFoods', 'workouts', 'foodLog', 'bodyWeight', 'measurements', 'activity', 'water',
@@ -80,6 +87,7 @@ SESSION_DAYS = 30
 MIN_PASSWORD = 8
 MAX_BODY = 16 * 1024
 MAX_FAILS, FAIL_WINDOW = 5, 15 * 60  # 5 wrong passwords per 15 minutes per address and name
+SEEN_EVERY = 300  # seconds between writes of a person's last-seen time
 MAX_HITS = 120  # visit pings an hour per address
 HIT_EVENTS = ('visit', 'guest', 'contact')
 MAX_SIGNUPS, SIGNUP_WINDOW = 10, 3600  # sign-up attempts per hour per address
@@ -156,6 +164,8 @@ def connect():
         db.execute('ALTER TABLE users ADD COLUMN is_coach INTEGER NOT NULL DEFAULT 0')
     if 'last_login' not in cols:
         db.execute('ALTER TABLE users ADD COLUMN last_login INTEGER')
+    if 'last_seen' not in cols:  # the last time a signed-in request came from them (sign-in alone misses people who stay signed in for weeks)
+        db.execute('ALTER TABLE users ADD COLUMN last_seen INTEGER')
     if 'must_change' not in cols:  # 1 = an admin made this account with a temporary password: only /api/password works until they choose their own
         db.execute('ALTER TABLE users ADD COLUMN must_change INTEGER NOT NULL DEFAULT 0')
     if 'level' not in {r['name'] for r in db.execute('PRAGMA table_info(shares)')}:  # 'view': read only. 'manage': the coach also sets goals and targets.
@@ -183,10 +193,31 @@ def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+
+
+def mail_ready():
+    return bool(SMTP_USER and SMTP_PASSWORD)
+
+
+def send_mail(to, subject, body):
+    """One plain-text email through the configured SMTP account (SSL, port 465 by default). Raises if it cannot be sent."""
+    msg = EmailMessage()
+    msg['From'], msg['To'], msg['Subject'] = MAIL_FROM, to, subject
+    msg.set_content(body)
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15, context=ssl.create_default_context()) as s:
+        s.login(SMTP_USER, SMTP_PASSWORD)
+        s.send_message(msg)
+
+
 def clean_name(name):
+    """A username: letters, digits, dot, dash, underscore, or an email address (one @, a dot after it, + allowed). Lower case, so an email is the same however it is typed."""
     name = (name or '').strip().lower()
-    ok = 1 <= len(name) <= 32 and all(c.isalnum() or c in '._-' for c in name)
-    return name if ok else None
+    if not 1 <= len(name) <= 64 or not all(c.isalnum() or c in '._-@+' for c in name):
+        return None
+    if '@' in name:
+        return name if EMAIL_RE.match(name) else None
+    return None if '+' in name else name
 
 
 # ───────── login throttle ─────────
@@ -274,10 +305,13 @@ class Handler(BaseHTTPRequestHandler):
         if not auth.startswith('Bearer '):
             return None
         row = db.execute(
-            'SELECT u.id, u.username, u.is_admin, u.must_change, u.created_at, s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id '
+            'SELECT u.id, u.username, u.is_admin, u.must_change, u.created_at, u.last_seen, s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id '
             'WHERE s.token_hash = ? AND s.expires_at > ?', (token_hash(auth[7:].strip()), int(time.time()))).fetchone()
         if row and row['is_admin'] and ADMIN_PRIVATE_ONLY and self._public():
             return None  # an admin's session is no use from the public address
+        if row and time.time() - (row['last_seen'] or 0) > SEEN_EVERY:
+            db.execute('UPDATE users SET last_seen = ? WHERE id = ?', (int(time.time()), row['id']))  # at most one write per person every few minutes
+            db.commit()
         return row
 
     def _pending(self, path):
@@ -330,11 +364,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, visit_stats(db))
                 now = int(time.time())
                 rows = db.execute(
-                    'SELECT u.username, u.is_admin, u.is_coach, u.must_change, u.created_at, u.last_login, '
+                    'SELECT u.username, u.is_admin, u.is_coach, u.must_change, u.created_at, u.last_login, u.last_seen, '
+                    '(SELECT MAX(updated_at) FROM records r WHERE r.user_id = u.id AND r.updated_at > 1000000000) AS last_edit, '
                     '(SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?) AS sessions '
                     'FROM users u ORDER BY u.id', (now,)).fetchall()
-                return self._json(200, {'users': [
-                    {'username': r['username'], 'isAdmin': bool(r['is_admin']), 'isCoach': bool(r['is_coach']), 'mustChange': bool(r['must_change']), 'createdAt': r['created_at'], 'lastLogin': r['last_login'], 'sessions': r['sessions']}
+                return self._json(200, {'mail': mail_ready(), 'users': [
+                    {'username': r['username'], 'isAdmin': bool(r['is_admin']), 'isCoach': bool(r['is_coach']), 'mustChange': bool(r['must_change']), 'createdAt': r['created_at'], 'lastLogin': r['last_login'], 'lastSeen': r['last_seen'], 'lastLogged': (r['last_edit'] // 1000 if r['last_edit'] and r['last_edit'] > 10 ** 11 else r['last_edit']), 'sessions': r['sessions']}
                     for r in rows]})
             finally:
                 db.close()
@@ -467,7 +502,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(429, {'error': 'Too many sign-up attempts. Try again later or contact %s.' % ADMIN_CONTACT}, {'Retry-After': str(SIGNUP_WINDOW)})
         record_fail(key)
         if not name:
-            return self._json(400, {'error': 'Username: 1 to 32 letters, digits, dot, dash or underscore.'})
+            return self._json(400, {'error': 'Username: an email address, or 1 to 64 letters, digits, dot, dash or underscore.'})
         if len(password) < MIN_PASSWORD:
             return self._json(400, {'error': 'Use a password of at least %d characters.' % MIN_PASSWORD})
         taken = {'error': 'The username "%s" is already taken. Choose another, or contact %s if it is yours.' % (name, ADMIN_CONTACT)}
@@ -755,7 +790,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {'error': 'Admins only.'})
             name, password = clean_name(str(data.get('username', ''))), str(data.get('password', ''))
             if not name:
-                return self._json(400, {'error': 'Username: 1 to 32 letters, digits, dot, dash or underscore.'})
+                return self._json(400, {'error': 'Username: an email address, or 1 to 64 letters, digits, dot, dash or underscore.'})
+            want_mail = bool(data.get('email'))
+            if want_mail and '@' not in name:
+                return self._json(400, {'error': 'To email their login the username must be an email address.'})
+            if want_mail and not mail_ready():
+                return self._json(400, {'error': 'Email is not set up on this server (SMTP_USER and SMTP_PASSWORD).'})
+            if want_mail and not password:
+                password = secrets.token_urlsafe(9)  # 12 characters; shown to the admin as well as emailed
             if len(password) < MIN_PASSWORD:
                 return self._json(400, {'error': 'Use a temporary password of at least %d characters.' % MIN_PASSWORD})
             salt, h = hash_password(password)
@@ -764,7 +806,15 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.IntegrityError:
                 return self._json(409, {'error': 'The username "%s" is already taken.' % name})
             db.commit()
-            return self._json(201, {'ok': True, 'username': name})
+            out = {'ok': True, 'username': name}
+            if want_mail:
+                out.update(password=password, emailed=False)
+                try:  # the account exists whatever happens next, and the admin is shown the password if the email fails
+                    send_mail(name, 'Your Gym & Food Tracker login', 'Hi,\n\nYour account is ready.\n\nOpen: %s\nUsername: %s\nTemporary password: %s\n\nYou will be asked to choose your own password the first time you sign in.\n' % (APP_URL or 'the app address you were given', name, password))
+                    out['emailed'] = True
+                except Exception as e:  # noqa: BLE001
+                    out['emailError'] = ('%s: %s' % (type(e).__name__, e))[:200]
+            return self._json(201, out)
         finally:
             db.close()
 
@@ -1074,15 +1124,16 @@ def cli(argv):
     db = connect()
     try:
         if cmd == 'users':
-            for r in db.execute('SELECT username, is_admin, is_coach, created_at, last_login FROM users ORDER BY id'):
+            for r in db.execute('SELECT username, is_admin, is_coach, created_at, last_login, last_seen FROM users ORDER BY id'):
                 seen = time.strftime('%Y-%m-%d %H:%M', time.localtime(r['last_login'])) if r['last_login'] else 'never'
-                print('%-20s %s%s  created %s  last login %s' % (r['username'], 'A' if r['is_admin'] else ' ', 'C' if r['is_coach'] else ' ', time.strftime('%Y-%m-%d', time.localtime(r['created_at'])), seen))
+                last = time.strftime('%Y-%m-%d %H:%M', time.localtime(r['last_seen'])) if r['last_seen'] else 'never'
+                print('%-28s %s%s  created %s  last login %s  last seen %s' % (r['username'], 'A' if r['is_admin'] else ' ', 'C' if r['is_coach'] else ' ', time.strftime('%Y-%m-%d', time.localtime(r['created_at'])), seen, last))
             return
         if len(argv) < 2:
             sys.exit(__doc__)
         name = clean_name(argv[1])
         if not name:
-            sys.exit('Name: 1 to 32 letters, digits, dot, dash or underscore.')
+            sys.exit('Name: an email address, or 1 to 64 letters, digits, dot, dash or underscore.')
         if cmd == 'adduser':
             if db.execute('SELECT 1 FROM users WHERE username = ?', (name,)).fetchone():
                 sys.exit('%s already exists.' % name)

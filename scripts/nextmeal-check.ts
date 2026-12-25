@@ -145,6 +145,43 @@ assert.equal(f, null, 'F: nothing planned when the day is already over')
 assert.ok(g && g.items.length > 0, 'G: still suggests something with no history')
 const s1 = mealShare(logs, today, 'lunch', 2400), s2 = mealShare([], today, 'lunch', 2400)
 assert.ok(s1.pattern && !s2.pattern && s2.frac > 0 && s2.frac < 1, 'share comes from your pattern, else a standard split')
+// eggs follow what you really eat: never more in a day than your most in the last 14 days (and never past 3 whole / 6 whites)
+import { eggCaps } from '../src/lib/mealplan'
+const eggHist: FoodEntry[] = []
+for (let i = 1; i <= 14; i++) { eggHist.push(entry(day(i), 'breakfast', 'quaker-oats', 50)); if (i % 3 === 0) eggHist.push(entry(day(i), 'breakfast', 'boiled-egg', 2)); if (i === 4) eggHist.push(entry(day(i), 'dinner', 'egg-white', 3)) }
+assert.deepEqual(eggCaps(eggHist, today), { 'boiled-egg': 2, 'egg-white': 3 }, 'caps are your most in a day')
+assert.equal(eggRoom([entry(today, 'breakfast', 'boiled-egg', 1)], { logs: eggHist, today })['boiled-egg'], 1, 'one of two used')
+assert.deepEqual(eggCaps(eggHist.filter((e) => e.date > day(3)), today), { 'boiled-egg': 3, 'egg-white': 6 }, 'fewer than 3 logged days: the usual limit')
+assert.deepEqual(eggCaps(eggHist.filter((e) => e.foodId === 'quaker-oats'), today), { 'boiled-egg': 0, 'egg-white': 0 }, 'no eggs in 14 days: none suggested')
+assert.deepEqual(eggCaps([...eggHist, entry(day(2), 'breakfast', 'boiled-egg', 6)], today)['boiled-egg'], 3, 'never past the hard limit of 3')
+const noEggLogs = eggHist.filter((e) => e.foodId === 'quaker-oats')
+for (const meal of ['breakfast', 'snacks', 'dinner'] as Meal[]) {
+  const np = nextMeal({ remaining: { kcal: 700, p: 60, c: 70, f: 25 }, meal, foods, habits: habits(noEggLogs, today), logs: noEggLogs, today, diet: 'nonveg', dayKcal: 2300 })
+  assert.ok(!np || !np.items.some((i) => i.p.food.id === 'boiled-egg' || i.p.food.id === 'egg-white'), `${meal}: no eggs for someone who logs none`)
+}
+// shuffle: another usual meal as the start, and foods already offered are not added again
+const shufLogs: FoodEntry[] = [...logs.filter((e) => e.meal !== 'Snacks')]
+for (let i = 1; i <= 8; i++) shufLogs.push(...(i % 2 ? [entry(day(i), 'snacks', 'banana', 1)] : [entry(day(i), 'snacks', 'curd', 1, 'katori'), entry(day(i), 'snacks', 'peanuts', 20)]))
+const shuf = (variant: number, skip = new Set<string>()) => nextMeal({ variant, skip, remaining: { kcal: 900, p: 70, c: 90, f: 35 }, meal: 'snacks', foods, habits: habits(shufLogs, today), logs: shufLogs, today, diet: 'nonveg', dayKcal: 2300 })!
+const ids = (n: ReturnType<typeof shuf>) => n.items.map((i) => `${i.p.food.id}:${i.p.amount}`).sort().join(',')
+const v0 = shuf(0), v1 = shuf(1), v2 = shuf(2)
+assert.ok(v0 && v1 && ids(v0) !== ids(v1), 'shuffle gives a different version: ' + ids(v0) + ' vs ' + ids(v1))
+assert.equal(ids(v2), ids(v0), 'shuffle goes round: two different usual snacks, so the third is the first again')
+const addedIds = new Set(v0.items.filter((i) => i.kind === 'added').map((i) => i.p.food.id))
+if (addedIds.size) assert.ok(!shuf(0, addedIds).items.some((i) => i.kind === 'added' && addedIds.has(i.p.food.id)), 'skipped foods are not added again')
+assert.equal(ids(shuf(0)), ids(v0), 'variant 0 is the same as before (deterministic)')
+// a meal that is already about its usual size is not topped up; a small one is, but only up to its usual size
+const usualB = mealShare(logs, today, 'breakfast', 2400).usual
+const fullB = [entry(today, 'breakfast', 'quaker-oats', 50), entry(today, 'breakfast', 'boiled-egg', 2)] // exactly its usual size: this used to get a 15% top-up anyway
+const fullKcal = fullB.reduce((t, e) => t + e.kcal, 0)
+assert.ok(fullKcal >= 0.85 * usualB, `test setup: this breakfast (${Math.round(fullKcal)}) should be at least 85% of usual (${Math.round(usualB)})`)
+assert.equal(run(fullB, 'breakfast'), null, 'a breakfast already at its usual size gets no top-up')
+const smallB = [entry(today, 'breakfast', 'boiled-egg', 1)]
+const topSmall = run(smallB, 'breakfast')
+assert.ok(topSmall && topSmall.topUp && topSmall.target.kcal + smallB[0].kcal <= usualB + 1e-6, 'a small breakfast is topped up, to no more than its usual size')
+// closing the day's gap never puts 100 g of protein in one food
+const bigGap = closeGap({ left: { kcal: 1267, p: 116, c: 119, f: 36 }, foods, habits: habits(logs, today), diet: 'nonveg', eggsLeft: eggRoom([]) })
+for (const pk of bigGap.picks) assert.ok((pk.pair ? pk.n.p + pk.pair.n.p : pk.n.p) <= 40 + 1e-6, `${pk.food.name} adds too much protein`)
 // determinism
 assert.deepEqual(JSON.stringify(run([], 'lunch')), JSON.stringify(a))
 console.log('\nALL PASSED')

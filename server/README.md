@@ -64,3 +64,6 @@ Edit the `Environment=` line of `tracker-backup.service` (the `DB`, `PHOTO_DIR` 
 - `POST /api/hit` (no sign-in) stores one row per day, random visitor id and event (`visit`, `guest`, `contact`) in the `hits` table with the time zone, language, phone or computer, the `?src=` tag, and whether the app was installed or opened inside Instagram. No address is stored. 120 per hour per address.
 - `GET /api/admin/stats` (admin only, so only from the Pi's own address, not Funnel) returns the 30-day totals. It is shown in the app under Admin tools, Users.
 - Static files are sent gzipped when the browser accepts it, compressed once per file version and kept in memory.
+
+## Emailing a new user's login
+Set `SMTP_USER` (the sending address), `SMTP_PASSWORD` (for Gmail, an app password), `APP_URL` (the address put in the email) and optionally `SMTP_HOST` (default smtp.gmail.com), `SMTP_PORT` (default 465, SSL) and `MAIL_FROM`. Keep them in a root-only file and load it with `EnvironmentFile=-/etc/tracker-mail.env` in the unit. Without `SMTP_USER` and `SMTP_PASSWORD` the option is not shown. `POST /api/admin/users` with `"email": true` and an email-address username makes the account (with a generated password if none is given) and sends the login; if sending fails the account still exists and the response carries `emailError` and the password.
